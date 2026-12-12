@@ -33,6 +33,8 @@ testpaths = ["tests"]
 [tool.ruff]
 line-length = 100
 target-version = "py312"
+# Fixture repos and eval tasks are targets for the agents, not Gauntlet's own code.
+extend-exclude = ["fixtures", "evals"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "B", "UP", "S"]
