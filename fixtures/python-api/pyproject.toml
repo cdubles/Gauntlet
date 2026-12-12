@@ -1,0 +1,22 @@
+[project]
+name = "issue-tracker"
+version = "0.1.0"
+description = "A small issue tracker API: users, issues, and comments."
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi>=0.168",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=9.2",
+    "httpx>=0.29",
+    "mypy>=2.4",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.mypy]
+python_version = "3.12"
+packages = ["app"]
