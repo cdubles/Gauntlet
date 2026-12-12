@@ -1,0 +1,32 @@
+id = "py-issue-labels"
+language = "python"
+kind = "feature"
+fixture = "python-api"
+
+request = """
+Add labels to issues.
+
+Endpoints:
+
+- POST /issues/{id}/labels with body {"name": "<label>"} adds a label to the issue.
+  - Returns 201 with {"labels": [...]} when the label is new, and 200 with the same body
+    if the issue already has that label (adding is idempotent).
+  - "labels" is the issue's full list of label names, sorted alphabetically.
+- DELETE /issues/{id}/labels/{name} removes a label from the issue.
+  - Returns 204 with no body.
+  - Returns 404 with {"detail": "label not found"} if the issue does not have that label.
+
+Rules:
+
+- A label name is 1 to 30 characters of lowercase letters, digits, and hyphens, and must
+  start with a letter or digit. Anything else returns 422.
+- Only the issue's reporter, its assignee, or an admin may add or remove labels. Anyone
+  else gets 403, the same as for PATCH /issues/{id}.
+- Both endpoints return 404 with {"detail": "issue not found"} for a missing issue.
+- Every issue response (GET /issues, GET /issues/{id}, POST /issues, PATCH /issues/{id})
+  includes "labels": the sorted list of label names, or [] when there are none.
+- GET /issues accepts an optional "label" query parameter that returns only issues with
+  that label. It can be combined with the existing "status" and "assignee" filters.
+- Deleting an issue deletes its labels.
+- All existing behavior and tests must keep working.
+"""

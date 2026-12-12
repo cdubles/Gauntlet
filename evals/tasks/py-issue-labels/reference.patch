@@ -1,0 +1,208 @@
+diff --git a/app/db.py b/app/db.py
+index e2b9fa6..480d666 100644
+--- a/app/db.py
++++ b/app/db.py
+@@ -35,6 +35,12 @@ CREATE TABLE IF NOT EXISTS comments (
+     body TEXT NOT NULL,
+     created_at TEXT NOT NULL
+ );
++
++CREATE TABLE IF NOT EXISTS issue_labels (
++    issue_id INTEGER NOT NULL REFERENCES issues (id) ON DELETE CASCADE,
++    name TEXT NOT NULL,
++    PRIMARY KEY (issue_id, name)
++);
+ """
+ 
+ 
+diff --git a/app/main.py b/app/main.py
+index 61e6d80..5d18222 100644
+--- a/app/main.py
++++ b/app/main.py
+@@ -5,7 +5,7 @@ from pathlib import Path
+ from fastapi import FastAPI
+ 
+ from app.db import init_db
+-from app.routes import comments, issues, users
++from app.routes import comments, issues, labels, users
+ 
+ 
+ def create_app(db_path: str | Path) -> FastAPI:
+@@ -16,4 +16,5 @@ def create_app(db_path: str | Path) -> FastAPI:
+     app.include_router(users.router)
+     app.include_router(issues.router)
+     app.include_router(comments.router)
++    app.include_router(labels.router)
+     return app
+diff --git a/app/routes/issues.py b/app/routes/issues.py
+index 19c274b..663ca48 100644
+--- a/app/routes/issues.py
++++ b/app/routes/issues.py
+@@ -7,7 +7,7 @@ from fastapi import APIRouter, HTTPException, Query, Response, status
+ 
+ from app.auth import AdminUser, CurrentUser, Db
+ from app.db import now, user_id_by_username
+-from app.schemas import IssueCreate, IssueOut, IssueUpdate, Status
++from app.schemas import IssueCreate, IssueOut, IssueUpdate, Status, User
+ 
+ router = APIRouter(prefix="/issues")
+ 
+@@ -31,11 +31,19 @@ JOIN users r ON r.id = i.reporter_id
+ LEFT JOIN users a ON a.id = i.assignee_id
+ WHERE (:status IS NULL OR i.status = :status)
+   AND (:assignee IS NULL OR a.username = :assignee)
++  AND (:label IS NULL OR EXISTS (
++        SELECT 1 FROM issue_labels l WHERE l.issue_id = i.id AND l.name = :label))
+ ORDER BY i.id
+ """
+ 
++LABELS_FOR_ISSUE = "SELECT name FROM issue_labels WHERE issue_id = ? ORDER BY name"
+ 
+-def to_issue(row: sqlite3.Row) -> IssueOut:
++
++def labels_for(conn: sqlite3.Connection, issue_id: int) -> list[str]:
++    return [r["name"] for r in conn.execute(LABELS_FOR_ISSUE, (issue_id,)).fetchall()]
++
++
++def to_issue(conn: sqlite3.Connection, row: sqlite3.Row) -> IssueOut:
+     return IssueOut(
+         id=row["id"],
+         title=row["title"],
+@@ -43,6 +51,7 @@ def to_issue(row: sqlite3.Row) -> IssueOut:
+         status=row["status"],
+         reporter=row["reporter"],
+         assignee=row["assignee"],
++        labels=labels_for(conn, row["id"]),
+         created_at=row["created_at"],
+         updated_at=row["updated_at"],
+     )
+@@ -55,15 +64,22 @@ def fetch_issue_row(conn: sqlite3.Connection, issue_id: int) -> sqlite3.Row:
+     return row
+ 
+ 
++def can_edit(user: User, row: sqlite3.Row) -> bool:
++    """The reporter, the assignee, and admins may change an issue."""
++    return user.role == "admin" or user.id in (row["reporter_id"], row["assignee_id"])
++
++
+ @router.get("")
+ def list_issues(
+     _: CurrentUser,
+     conn: Db,
+     status_filter: Annotated[Status | None, Query(alias="status")] = None,
+     assignee: str | None = None,
++    label: str | None = None,
+ ) -> list[IssueOut]:
+-    rows = conn.execute(ISSUE_LIST, {"status": status_filter, "assignee": assignee}).fetchall()
+-    return [to_issue(r) for r in rows]
++    params = {"status": status_filter, "assignee": assignee, "label": label}
++    rows = conn.execute(ISSUE_LIST, params).fetchall()
++    return [to_issue(conn, r) for r in rows]
+ 
+ 
+ @router.post("", status_code=status.HTTP_201_CREATED)
+@@ -76,23 +92,23 @@ def create_issue(payload: IssueCreate, user: CurrentUser, conn: Db) -> IssueOut:
+     )
+     if cur.lastrowid is None:
+         raise RuntimeError("insert did not return a row id")
+-    return to_issue(fetch_issue_row(conn, cur.lastrowid))
++    return to_issue(conn, fetch_issue_row(conn, cur.lastrowid))
+ 
+ 
+ @router.get("/{issue_id}")
+ def get_issue(issue_id: int, _: CurrentUser, conn: Db) -> IssueOut:
+-    return to_issue(fetch_issue_row(conn, issue_id))
++    return to_issue(conn, fetch_issue_row(conn, issue_id))
+ 
+ 
+ @router.patch("/{issue_id}")
+ def update_issue(issue_id: int, payload: IssueUpdate, user: CurrentUser, conn: Db) -> IssueOut:
+     row = fetch_issue_row(conn, issue_id)
+-    if user.role != "admin" and user.id not in (row["reporter_id"], row["assignee_id"]):
++    if not can_edit(user, row):
+         raise HTTPException(status.HTTP_403_FORBIDDEN, "not allowed to edit this issue")
+ 
+     changes = payload.model_dump(exclude_unset=True)
+     if not changes:
+-        return to_issue(row)
++        return to_issue(conn, row)
+     for field in ("title", "body", "status"):
+         if field in changes and changes[field] is None:
+             raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, f"{field} cannot be null")
+@@ -119,7 +135,7 @@ def update_issue(issue_id: int, payload: IssueUpdate, user: CurrentUser, conn: D
+             issue_id,
+         ),
+     )
+-    return to_issue(fetch_issue_row(conn, issue_id))
++    return to_issue(conn, fetch_issue_row(conn, issue_id))
+ 
+ 
+ @router.delete("/{issue_id}", status_code=status.HTTP_204_NO_CONTENT)
+diff --git a/app/routes/labels.py b/app/routes/labels.py
+new file mode 100644
+index 0000000..3cb64a0
+--- /dev/null
++++ b/app/routes/labels.py
+@@ -0,0 +1,38 @@
++"""Labels on issues."""
++
++from fastapi import APIRouter, HTTPException, Response, status
++
++from app.auth import CurrentUser, Db
++from app.routes.issues import can_edit, fetch_issue_row, labels_for
++from app.schemas import LabelCreate, LabelsOut
++
++router = APIRouter(prefix="/issues/{issue_id}/labels")
++
++
++@router.post("", status_code=status.HTTP_201_CREATED)
++def add_label(
++    issue_id: int, payload: LabelCreate, user: CurrentUser, conn: Db, response: Response
++) -> LabelsOut:
++    row = fetch_issue_row(conn, issue_id)
++    if not can_edit(user, row):
++        raise HTTPException(status.HTTP_403_FORBIDDEN, "not allowed to edit this issue")
++    cur = conn.execute(
++        "INSERT OR IGNORE INTO issue_labels (issue_id, name) VALUES (?, ?)",
++        (issue_id, payload.name),
++    )
++    if cur.rowcount == 0:
++        response.status_code = status.HTTP_200_OK
++    return LabelsOut(labels=labels_for(conn, issue_id))
++
++
++@router.delete("/{name}", status_code=status.HTTP_204_NO_CONTENT)
++def remove_label(issue_id: int, name: str, user: CurrentUser, conn: Db) -> Response:
++    row = fetch_issue_row(conn, issue_id)
++    if not can_edit(user, row):
++        raise HTTPException(status.HTTP_403_FORBIDDEN, "not allowed to edit this issue")
++    cur = conn.execute(
++        "DELETE FROM issue_labels WHERE issue_id = ? AND name = ?", (issue_id, name)
++    )
++    if cur.rowcount == 0:
++        raise HTTPException(status.HTTP_404_NOT_FOUND, "label not found")
++    return Response(status_code=status.HTTP_204_NO_CONTENT)
+diff --git a/app/schemas.py b/app/schemas.py
+index 56124e6..c0791b0 100644
+--- a/app/schemas.py
++++ b/app/schemas.py
+@@ -47,10 +47,19 @@ class IssueOut(BaseModel):
+     status: Status
+     reporter: str
+     assignee: str | None
++    labels: list[str] = Field(default_factory=list)
+     created_at: str
+     updated_at: str
+ 
+ 
++class LabelCreate(BaseModel):
++    name: str = Field(pattern=r"^[a-z0-9][a-z0-9-]{0,29}$")
++
++
++class LabelsOut(BaseModel):
++    labels: list[str]
++
++
+ class CommentCreate(BaseModel):
+     body: str = Field(min_length=1, max_length=5_000)
+ 
