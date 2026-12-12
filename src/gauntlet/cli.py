@@ -13,7 +13,24 @@ from gauntlet.sandbox import container
 
 app = typer.Typer(help="Gauntlet: code has to earn its way through.", no_args_is_help=True)
 sandbox_app = typer.Typer(help="Manage and check the agent sandbox.", no_args_is_help=True)
+eval_app = typer.Typer(help="Eval tasks and the benchmark.", no_args_is_help=True)
 app.add_typer(sandbox_app, name="sandbox")
+app.add_typer(eval_app, name="eval")
+
+
+def _build_images(*, proxy: bool) -> None:
+    docker_dir = config.REPO_ROOT / "docker"
+    if proxy:
+        typer.echo("Building egress proxy image...")
+        container.build_image(
+            config.PROXY_IMAGE, docker_dir / "egress-proxy" / "Dockerfile",
+            docker_dir / "egress-proxy",
+        )
+    typer.echo("Building Python sandbox image...")
+    container.build_image(
+        config.SANDBOX_PYTHON_IMAGE, docker_dir / "sandbox-python" / "Dockerfile",
+        config.REPO_ROOT,
+    )
 
 
 @app.command()
@@ -43,18 +60,8 @@ def sandbox_check(
         typer.echo("ANTHROPIC_API_KEY is not set. Add it to .env (see .env.example).", err=True)
         raise typer.Exit(code=2)
 
-    docker_dir = config.REPO_ROOT / "docker"
     if build:
-        typer.echo("Building egress proxy image...")
-        container.build_image(
-            config.PROXY_IMAGE, docker_dir / "egress-proxy" / "Dockerfile",
-            docker_dir / "egress-proxy",
-        )
-        typer.echo("Building Python sandbox image...")
-        container.build_image(
-            config.SANDBOX_PYTHON_IMAGE, docker_dir / "sandbox-python" / "Dockerfile",
-            config.REPO_ROOT,
-        )
+        _build_images(proxy=True)
 
     typer.echo("Starting egress proxy and networks...")
     container.ensure_proxy()
@@ -101,3 +108,36 @@ def sandbox_check(
             typer.echo(f"\nsandbox stderr:\n{result.stderr.strip()[-2000:]}", err=True)
         raise typer.Exit(code=1)
     typer.echo("\nSandbox OK: the model API is reachable through the proxy, and nothing else is.")
+
+
+@eval_app.command("validate")
+def eval_validate(
+    task_ids: Annotated[
+        list[str] | None, typer.Argument(help="Task ids to check. Default: all tasks.")
+    ] = None,
+    build: Annotated[bool, typer.Option(help="Rebuild the sandbox image first.")] = True,
+) -> None:
+    """Check that tasks fail at the start and pass with their reference solution."""
+    from gauntlet.evals.tasks import TASKS_DIR, TaskError, load_task, load_tasks
+    from gauntlet.evals.validate import validate_task
+
+    try:
+        tasks = (
+            [load_task(TASKS_DIR / task_id) for task_id in task_ids] if task_ids else load_tasks()
+        )
+    except TaskError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=2) from None
+    if build:
+        _build_images(proxy=False)
+
+    failed = 0
+    for task in tasks:
+        report = validate_task(task)
+        typer.echo(f"\n{task.id}: {'valid' if report.passed else 'INVALID'}")
+        for step in report.steps:
+            typer.echo(f"  {step}")
+        failed += not report.passed
+    typer.echo(f"\n{len(tasks) - failed}/{len(tasks)} tasks valid.")
+    if failed:
+        raise typer.Exit(code=1)
