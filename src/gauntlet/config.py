@@ -1,1 +1,37 @@
 """Settings: model per role, budget caps, loop caps, concurrency limit."""
+
+import os
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+
+# Docker resources.
+PROXY_IMAGE = "gauntlet-egress-proxy"
+SANDBOX_PYTHON_IMAGE = "gauntlet-sandbox-python"
+PROXY_CONTAINER = "gauntlet-egress-proxy"
+EGRESS_NETWORK = "gauntlet-egress"  # proxy only: has a route to the internet
+SANDBOX_NETWORK = "gauntlet-sandbox"  # internal: no route out except the proxy
+PROXY_ALIAS = "egress-proxy"
+PROXY_PORT = 3128
+
+# Cheapest model, used only for the sandbox smoke check.
+SMOKE_MODEL = "claude-haiku-5-5"
+
+
+def load_dotenv(path: Path = REPO_ROOT / ".env") -> None:
+    """Load KEY=VALUE lines from a .env file into os.environ.
+
+    Variables already set in the environment win. Blank lines and lines
+    starting with # are ignored. Values are never logged.
+    """
+    if not path.is_file():
+        return
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        key = key.strip()
+        value = value.strip().strip("'\"")
+        if key and value and key not in os.environ:
+            os.environ[key] = value
