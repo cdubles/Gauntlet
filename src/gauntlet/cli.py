@@ -141,3 +141,56 @@ def eval_validate(
     typer.echo(f"\n{len(tasks) - failed}/{len(tasks)} tasks valid.")
     if failed:
         raise typer.Exit(code=1)
+
+
+@eval_app.command("run")
+def eval_run(
+    task_id: Annotated[str, typer.Argument(help="The task to run.")],
+    config_name: Annotated[
+        str, typer.Option("--config", help="A: single agent. B and C are not built yet.")
+    ] = "A",
+    budget: Annotated[
+        float, typer.Option(help="Dollar cap for the run.")
+    ] = config.DEFAULT_RUN_BUDGET_USD,
+    max_turns: Annotated[int, typer.Option(help="Turn cap for the agent.")] = (
+        config.DEFAULT_MAX_TURNS
+    ),
+    build: Annotated[bool, typer.Option(help="Rebuild the sandbox image first.")] = True,
+) -> None:
+    """Run one eval task under a config and score it against the hidden tests."""
+    from gauntlet.evals.tasks import TASKS_DIR, TaskError, load_task
+    from gauntlet.orchestrator.pipeline import run_single_agent
+
+    config.load_dotenv()
+    if not os.environ.get("ANTHROPIC_API_KEY"):
+        typer.echo("ANTHROPIC_API_KEY is not set. Add it to .env (see .env.example).", err=True)
+        raise typer.Exit(code=2)
+    if config_name.upper() != "A":
+        typer.echo(f"Config {config_name} is not implemented yet.", err=True)
+        raise typer.Exit(code=2)
+    try:
+        task = load_task(TASKS_DIR / task_id)
+    except TaskError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=2) from None
+    if build:
+        _build_images(proxy=False)
+
+    typer.echo(f"Running {task.id} under config A (budget ${budget:.2f}, {max_turns} turns)...")
+    result = run_single_agent(task, budget_usd=budget, max_turns=max_turns)
+
+    hidden = result.hidden_tests.summary if result.hidden_tests else "not run"
+    own = result.own_tests.summary if result.own_tests else "not run"
+    typer.echo(f"\nRun:          {result.run_id}")
+    typer.echo(f"Status:       {result.status.upper()}")
+    typer.echo(f"Hidden tests: {hidden}")
+    typer.echo(f"Repo tests:   {own}")
+    typer.echo(f"Cost:         ${result.cost_usd:.4f}")
+    typer.echo(f"Tokens:       {result.tokens_in:,} in, {result.tokens_out:,} out")
+    typer.echo(f"Agent time:   {result.agent_duration_ms / 1000:.0f}s")
+    typer.echo(f"Diff:         {result.diff_lines} lines")
+    for note in result.notes:
+        typer.echo(f"Note:         {note}")
+    typer.echo(f"Output:       {result.run_dir}")
+    if result.status != "passed":
+        raise typer.Exit(code=1)
