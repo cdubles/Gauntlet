@@ -32,6 +32,22 @@ MODELS: dict[str, str] = {
 DEFAULT_RUN_BUDGET_USD = 2.00
 DEFAULT_MAX_TURNS = 80
 RUN_TIMEOUT_S = 30 * 60
+SESSION_TIMEOUT_S = 15 * 60
+MIN_SESSION_BUDGET_USD = 0.05
+"""Don't start a session with less than this left in the run's budget."""
+
+# Gauntlet loop caps (design-decisions.md "Plan fixes"): each is separate, and a run
+# that reaches any of them ends as a failure.
+MAX_FIX_ATTEMPTS = 3
+MAX_DISPUTE_ROUNDS = 2
+
+ROLE_MAX_TURNS: dict[str, int] = {
+    "single": DEFAULT_MAX_TURNS,
+    "planner": 30,
+    "tester": 50,
+    "builder": 80,
+    "fixer": 50,
+}
 
 
 def load_dotenv(path: Path = REPO_ROOT / ".env") -> None:
