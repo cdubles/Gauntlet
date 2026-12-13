@@ -1,0 +1,78 @@
+"""Score a finished run: hidden tests (ground truth) and the repo's own tests.
+
+Both run in the language's sandbox image with networking off and the repo mounted
+read-only, so the code under test can neither reach out nor change what is scored.
+"""
+
+import re
+import shutil
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any
+
+from gauntlet.adapters.base import LanguageAdapter
+from gauntlet.evals.tasks import EvalTask
+from gauntlet.sandbox.container import run_offline
+from gauntlet.sandbox.worktree import COPY_IGNORE, remove_tree
+
+HIDDEN_DIR = ".hidden_tests"
+SCORING_TIMEOUT_S = 600
+
+_COUNT = re.compile(r"(\d+) (passed|failed|errors?|skipped)")
+
+
+@dataclass
+class TestOutcome:
+    passed: bool
+    counts: dict[str, int]
+    summary: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def parse_pytest_counts(output: str) -> dict[str, int]:
+    """Counts from pytest's last summary line, e.g. '3 failed, 28 passed in 4.2s'."""
+    lines = [ln for ln in output.strip().splitlines() if ln.strip()]
+    counts: dict[str, int] = {}
+    for number, kind in _COUNT.findall(lines[-1] if lines else ""):
+        counts["errors" if kind.startswith("error") else kind] = int(number)
+    return counts
+
+
+def _outcome(returncode: int, stdout: str, stderr: str) -> TestOutcome:
+    lines = [ln for ln in stdout.strip().splitlines() if ln.strip()]
+    summary = lines[-1] if lines else stderr.strip()[-300:]
+    counts = parse_pytest_counts(stdout)
+    # Passing means pytest exited cleanly *and* actually ran tests.
+    return TestOutcome(passed=returncode == 0 and counts.get("passed", 0) > 0,
+                       counts=counts, summary=summary)
+
+
+def install_hidden_tests(task: EvalTask, repo: Path) -> None:
+    """Copy the hidden tests into the repo, replacing anything already at that path."""
+    target = repo / HIDDEN_DIR
+    remove_tree(target)
+    shutil.copytree(task.hidden_tests_dir, target, ignore=COPY_IGNORE)
+    # An empty config inside the hidden folder: pytest uses it instead of any config
+    # in the repo, and treats the hidden folder as rootdir.
+    (target / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
+
+
+def run_hidden_tests(task: EvalTask, repo: Path, adapter: LanguageAdapter) -> TestOutcome:
+    install_hidden_tests(task, repo)
+    try:
+        result = run_offline(
+            adapter.sandbox_image, repo, adapter.hidden_test_command(HIDDEN_DIR),
+            timeout_s=SCORING_TIMEOUT_S,
+        )
+    finally:
+        remove_tree(repo / HIDDEN_DIR)
+    return _outcome(result.returncode, result.stdout, result.stderr)
+
+
+def run_own_tests(repo: Path, adapter: LanguageAdapter) -> TestOutcome:
+    result = run_offline(
+        adapter.sandbox_image, repo, adapter.test_command(), timeout_s=SCORING_TIMEOUT_S
+    )
+    return _outcome(result.returncode, result.stdout, result.stderr)

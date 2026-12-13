@@ -11,6 +11,7 @@ tunnels to hosts in docker/egress-proxy/allowed_hosts.txt.
 
 import shutil
 import subprocess
+import uuid
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -28,11 +29,16 @@ def _docker_path() -> str:
     return path
 
 
-def docker(*args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
-    """Run a docker CLI command and capture its output."""
+def docker(
+    *args: str, check: bool = True, timeout_s: float | None = None
+) -> subprocess.CompletedProcess[str]:
+    """Run a docker CLI command and capture its output.
+
+    Raises subprocess.TimeoutExpired if timeout_s passes first.
+    """
     result = subprocess.run(  # noqa: S603 - resolved docker binary, no shell
         [_docker_path(), *args], capture_output=True, text=True, encoding="utf-8",
-        errors="replace",
+        errors="replace", timeout=timeout_s,
     )
     if check and result.returncode != 0:
         raise DockerError(f"docker {' '.join(args)} failed:\n{result.stderr.strip()}")
@@ -113,3 +119,64 @@ def run_in_sandbox(
 def proxy_logs(since: str) -> str:
     """Return the proxy's access log lines since a timestamp (RFC 3339 or Unix)."""
     return docker("logs", "--since", since, config.PROXY_CONTAINER).stdout
+
+
+# Resource limits for every sandbox container.
+_LIMITS = (
+    "--cap-drop", "ALL",
+    "--security-opt", "no-new-privileges",
+    "--memory", "4g",
+    "--cpus", "2",
+    "--pids-limit", "512",
+)
+
+
+def _run_with_timeout(
+    name: str, args: list[str], timeout_s: float
+) -> subprocess.CompletedProcess[str]:
+    """docker run a named container; kill it if it outlives timeout_s."""
+    try:
+        return docker("run", "--rm", "--name", name, *args, check=False, timeout_s=timeout_s)
+    except subprocess.TimeoutExpired:
+        docker("kill", name, check=False)
+        docker("rm", "--force", name, check=False)
+        return subprocess.CompletedProcess(args, 124, "", f"timed out after {timeout_s:.0f}s")
+
+
+def run_agent(
+    *, run_id: str, image: str, repo: Path, out_dir: Path, command: Sequence[str],
+    timeout_s: float,
+) -> subprocess.CompletedProcess[str]:
+    """Run an agent container: repo at /workspace, run output at /out, egress via the proxy.
+
+    The API key is forwarded by name only, so it never appears on a command line.
+    """
+    ensure_proxy()
+    proxy_url = f"http://{config.PROXY_ALIAS}:{config.PROXY_PORT}"
+    args = [
+        "--network", config.SANDBOX_NETWORK,
+        *_LIMITS,
+        "--env", f"HTTPS_PROXY={proxy_url}",
+        "--env", f"https_proxy={proxy_url}",
+        "--env", "NO_PROXY=",
+        "--env", "ANTHROPIC_API_KEY",
+        "--volume", f"{repo.resolve()}:/workspace",
+        "--volume", f"{out_dir.resolve()}:/out",
+        "--workdir", "/workspace",
+        image, *command,
+    ]
+    return _run_with_timeout(f"gauntlet-run-{run_id}", args, timeout_s)
+
+
+def run_offline(
+    image: str, repo: Path, command: Sequence[str], *, timeout_s: float
+) -> subprocess.CompletedProcess[str]:
+    """Run a command against a repo with networking off and the repo read-only."""
+    args = [
+        "--network", "none",
+        *_LIMITS,
+        "--volume", f"{repo.resolve()}:/workspace:ro",
+        "--workdir", "/workspace",
+        image, *command,
+    ]
+    return _run_with_timeout(f"gauntlet-offline-{uuid.uuid4().hex[:12]}", args, timeout_s)
