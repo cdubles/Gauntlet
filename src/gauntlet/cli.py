@@ -147,26 +147,26 @@ def eval_validate(
 def eval_run(
     task_id: Annotated[str, typer.Argument(help="The task to run.")],
     config_name: Annotated[
-        str, typer.Option("--config", help="A: single agent. B and C are not built yet.")
+        str,
+        typer.Option("--config", help="A: single agent. B: gauntlet without security gate."),
     ] = "A",
     budget: Annotated[
-        float, typer.Option(help="Dollar cap for the run.")
+        float, typer.Option(help="Dollar cap for the whole run.")
     ] = config.DEFAULT_RUN_BUDGET_USD,
-    max_turns: Annotated[int, typer.Option(help="Turn cap for the agent.")] = (
-        config.DEFAULT_MAX_TURNS
-    ),
     build: Annotated[bool, typer.Option(help="Rebuild the sandbox image first.")] = True,
 ) -> None:
     """Run one eval task under a config and score it against the hidden tests."""
     from gauntlet.evals.tasks import TASKS_DIR, TaskError, load_task
-    from gauntlet.orchestrator.pipeline import run_single_agent
+    from gauntlet.orchestrator.pipeline import run_gauntlet, run_single_agent
 
+    runners = {"A": run_single_agent, "B": run_gauntlet}
+    config_name = config_name.upper()
+    if config_name not in runners:
+        typer.echo(f"Config {config_name} is not implemented yet.", err=True)
+        raise typer.Exit(code=2)
     config.load_dotenv()
     if not os.environ.get("ANTHROPIC_API_KEY"):
         typer.echo("ANTHROPIC_API_KEY is not set. Add it to .env (see .env.example).", err=True)
-        raise typer.Exit(code=2)
-    if config_name.upper() != "A":
-        typer.echo(f"Config {config_name} is not implemented yet.", err=True)
         raise typer.Exit(code=2)
     try:
         task = load_task(TASKS_DIR / task_id)
@@ -176,15 +176,22 @@ def eval_run(
     if build:
         _build_images(proxy=False)
 
-    typer.echo(f"Running {task.id} under config A (budget ${budget:.2f}, {max_turns} turns)...")
-    result = run_single_agent(task, budget_usd=budget, max_turns=max_turns)
+    typer.echo(f"Running {task.id} under config {config_name} (budget ${budget:.2f})...")
+    result = runners[config_name](task, budget_usd=budget)
 
     hidden = result.hidden_tests.summary if result.hidden_tests else "not run"
     own = result.own_tests.summary if result.own_tests else "not run"
     typer.echo(f"\nRun:          {result.run_id}")
     typer.echo(f"Status:       {result.status.upper()}")
+    typer.echo(f"Shipped:      {'yes' if result.shipped else 'no'} ({result.stop_reason})")
     typer.echo(f"Hidden tests: {hidden}")
     typer.echo(f"Repo tests:   {own}")
+    typer.echo(f"Sessions:     {', '.join(result.sessions) or 'none'}")
+    if config_name != "A":
+        typer.echo(
+            f"Loops:        {result.fix_attempts} fix attempts, "
+            f"{result.dispute_rounds} dispute rounds"
+        )
     typer.echo(f"Cost:         ${result.cost_usd:.4f}")
     typer.echo(f"Tokens:       {result.tokens_in:,} in, {result.tokens_out:,} out")
     typer.echo(f"Agent time:   {result.agent_duration_ms / 1000:.0f}s")

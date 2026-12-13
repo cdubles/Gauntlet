@@ -50,13 +50,16 @@ async def run_session(
     prompt: str,
     *,
     repo: Path,
+    out_dir: Path,
     adapter: LanguageAdapter,
     tracer: TraceWriter,
     budget_usd: float,
     max_turns: int,
 ) -> SessionResult:
     policy = PathPolicy(root=repo, writable=role.writable, read_only=role.read_only)
-    ctx = ToolContext(role=role.name, policy=policy, adapter=adapter, tracer=tracer)
+    ctx = ToolContext(
+        role=role.name, policy=policy, adapter=adapter, tracer=tracer, out_dir=out_dir
+    )
     allowed = {full_name(n) for n in role.tools}
 
     async def gate_tools(

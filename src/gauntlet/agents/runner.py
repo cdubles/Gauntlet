@@ -3,7 +3,7 @@
 Usage (inside the container): python -m gauntlet.agents.runner /out/job.json
 
 Reads the job, runs the role's session against /workspace, appends events to
-/out/trace.jsonl and writes the session result to /out/session.json.
+/out/trace.jsonl, and writes the session's artifacts and result to /out/<session>/.
 """
 
 import asyncio
@@ -11,7 +11,7 @@ import json
 import sys
 from pathlib import Path
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 from gauntlet.adapters import get_adapter
 from gauntlet.agents.roles import ROLES
@@ -29,6 +29,8 @@ class AgentJob(BaseModel):
     task_id: str | None
     config: str
     role: str
+    session: str = Field(pattern=r"^[a-z]+-\d+$")
+    """Unique name for this session within the run, e.g. builder-1. Names its output folder."""
     language: str
     prompt: str
     budget_usd: float
@@ -45,13 +47,15 @@ def main() -> int:
     tracer = TraceWriter(
         OUT / "trace.jsonl", run_id=job.run_id, task_id=job.task_id, config=job.config
     )
+    session_dir = OUT / job.session
+    session_dir.mkdir(parents=True, exist_ok=True)
     result = asyncio.run(
         run_session(
-            role, job.prompt, repo=WORKSPACE, adapter=adapter, tracer=tracer,
-            budget_usd=job.budget_usd, max_turns=job.max_turns,
+            role, job.prompt, repo=WORKSPACE, out_dir=session_dir, adapter=adapter,
+            tracer=tracer, budget_usd=job.budget_usd, max_turns=job.max_turns,
         )
     )
-    (OUT / f"session-{role.name}.json").write_text(
+    (session_dir / "session.json").write_text(
         json.dumps(result.to_dict(), indent=2), encoding="utf-8"
     )
     return 0

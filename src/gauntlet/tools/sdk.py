@@ -8,12 +8,13 @@ import asyncio
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from claude_agent_sdk import McpSdkServerConfig, SdkMcpTool, create_sdk_mcp_server, tool
 
 from gauntlet.adapters.base import LanguageAdapter
-from gauntlet.tools import files
+from gauntlet.tools import files, handoff
 from gauntlet.tools.commands import run_command
 from gauntlet.tools.files import ToolResult
 from gauntlet.tools.paths import PathPolicy
@@ -33,6 +34,8 @@ class ToolContext:
     policy: PathPolicy
     adapter: LanguageAdapter
     tracer: TraceWriter
+    out_dir: Path
+    """Where this session's handoff artifacts are written."""
 
 
 @dataclass(frozen=True)
@@ -95,6 +98,44 @@ _TOOLS: dict[str, _ToolDef] = {
         _schema({}, []),
         lambda ctx, a: run_command(ctx.adapter.typecheck_command(), ctx.policy.root),
     ),
+    "submit_spec": _ToolDef(
+        "Submit the spec as a JSON string matching this JSON Schema. Call it again to "
+        "replace an earlier submission. Schema:\n" + handoff.SPEC_SCHEMA_TEXT,
+        _schema({"spec_json": "The spec as a JSON object, serialized to a string."},
+                ["spec_json"]),
+        lambda ctx, a: handoff.submit_spec(ctx.out_dir, a["spec_json"]),
+    ),
+    "file_test_dispute": _ToolDef(
+        "File a dispute against a test you believe contradicts the spec, instead of "
+        "working around it. The tester reviews disputes after your session ends.",
+        _schema(
+            {
+                "test_file": "Path of the test file.",
+                "test_name": "Name of the test function.",
+                "criterion_id": "The acceptance criterion at issue (e.g. AC3), or empty.",
+                "spec_quote": "The exact spec text the test contradicts.",
+                "reason": "Why the test is wrong.",
+            },
+            ["test_file", "test_name", "spec_quote", "reason"],
+        ),
+        lambda ctx, a: handoff.file_test_dispute(
+            ctx.out_dir, {**a, "criterion_id": a.get("criterion_id") or None}
+        ),
+    ),
+    "submit_resolution": _ToolDef(
+        "Record your decision on one dispute: upheld (test unchanged), amended (you "
+        "changed the test) or removed (you deleted the test). Call once per dispute.",
+        _schema(
+            {
+                "test_file": "Path of the disputed test file.",
+                "test_name": "Name of the disputed test.",
+                "verdict": "One of: upheld, amended, removed.",
+                "reason": "Why, with reference to the spec.",
+            },
+            ["test_file", "test_name", "verdict", "reason"],
+        ),
+        lambda ctx, a: handoff.submit_resolution(ctx.out_dir, a),
+    ),
 }
 
 TOOL_NAMES = tuple(_TOOLS)
@@ -104,7 +145,7 @@ def _summarize(args: dict[str, Any]) -> dict[str, Any]:
     """Arguments safe to put in the trace: paths and sizes, never file contents."""
     summary: dict[str, Any] = {}
     for key, value in args.items():
-        if key in ("path", "directory"):
+        if key in ("path", "directory", "test_file", "test_name", "verdict", "criterion_id"):
             summary[key] = value
         elif isinstance(value, str):
             summary[f"{key}_chars"] = len(value)
