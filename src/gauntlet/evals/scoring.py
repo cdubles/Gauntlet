@@ -17,18 +17,26 @@ from gauntlet.sandbox.worktree import COPY_IGNORE, remove_tree
 
 HIDDEN_DIR = ".hidden_tests"
 SCORING_TIMEOUT_S = 600
+OUTPUT_TAIL_CHARS = 8_000
 
 _COUNT = re.compile(r"(\d+) (passed|failed|errors?|skipped)")
 
 
 @dataclass
 class TestOutcome:
+    __test__ = False  # not a pytest test class
+
     passed: bool
     counts: dict[str, int]
     summary: str
+    output_tail: str = ""
+    """The end of the test output, for the fixer. Left out of traces."""
 
-    def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+    def to_dict(self, *, with_output: bool = False) -> dict[str, Any]:
+        data = asdict(self)
+        if not with_output:
+            data.pop("output_tail")
+        return data
 
 
 def parse_pytest_counts(output: str) -> dict[str, int]:
@@ -45,8 +53,13 @@ def _outcome(returncode: int, stdout: str, stderr: str) -> TestOutcome:
     summary = lines[-1] if lines else stderr.strip()[-300:]
     counts = parse_pytest_counts(stdout)
     # Passing means pytest exited cleanly *and* actually ran tests.
-    return TestOutcome(passed=returncode == 0 and counts.get("passed", 0) > 0,
-                       counts=counts, summary=summary)
+    output = (stdout + stderr).strip()
+    return TestOutcome(
+        passed=returncode == 0 and counts.get("passed", 0) > 0,
+        counts=counts,
+        summary=summary,
+        output_tail=output[-OUTPUT_TAIL_CHARS:],
+    )
 
 
 def install_hidden_tests(task: EvalTask, repo: Path) -> None:
