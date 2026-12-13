@@ -17,6 +17,22 @@ PROXY_PORT = 3128
 # Cheapest model, used only for the sandbox smoke check.
 SMOKE_MODEL = "claude-haiku-5-5"
 
+# Model per role (docs/design-decisions.md section 7). Check names and prices before
+# benchmark runs.
+MODELS: dict[str, str] = {
+    "single": "claude-sonnet-5-5",  # config A uses the builder's model
+    "planner": "claude-haiku-5-5",
+    "tester": "claude-sonnet-5-5",
+    "builder": "claude-sonnet-5-5",
+    "fixer": "claude-sonnet-5-5",
+    "reviewer": "claude-opus-5-5",
+}
+
+# Per-run limits. Set the budget from measured runs (design-decisions.md section 3).
+DEFAULT_RUN_BUDGET_USD = 2.00
+DEFAULT_MAX_TURNS = 80
+RUN_TIMEOUT_S = 30 * 60
+
 
 def load_dotenv(path: Path = REPO_ROOT / ".env") -> None:
     """Load KEY=VALUE lines from a .env file into os.environ.
