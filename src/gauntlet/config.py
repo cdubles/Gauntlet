@@ -40,6 +40,8 @@ MIN_SESSION_BUDGET_USD = 0.05
 # that reaches any of them ends as a failure.
 MAX_FIX_ATTEMPTS = 3
 MAX_DISPUTE_ROUNDS = 2
+MAX_SECURITY_FIXES = 2
+"""Config C: fixer sessions sent back after a security veto. The next veto ends the run."""
 
 ROLE_MAX_TURNS: dict[str, int] = {
     "single": DEFAULT_MAX_TURNS,
@@ -47,6 +49,7 @@ ROLE_MAX_TURNS: dict[str, int] = {
     "tester": 50,
     "builder": 80,
     "fixer": 50,
+    "reviewer": 40,
 }
 
 

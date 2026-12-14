@@ -1,4 +1,5 @@
-"""Pydantic models for typed handoffs: spec, test dispute, dispute resolution.
+"""Pydantic models for typed handoffs: spec, test dispute, dispute resolution,
+security review.
 
 Agents submit these through tools that validate them before writing, and the
 orchestrator validates them again on read. A malformed handoff fails loudly
@@ -63,3 +64,39 @@ class DisputeResolution(_Artifact):
     test_name: str = Field(min_length=1)
     verdict: Literal["upheld", "amended", "removed"]
     reason: str = Field(min_length=1)
+
+
+ReviewSeverity = Literal["critical", "high", "medium", "low"]
+ReviewCategory = Literal[
+    "authorization", "authentication", "injection", "secrets_exposure", "input_trust",
+    "path_traversal", "data_exposure", "other",
+]
+BLOCKING_REVIEW_SEVERITIES: frozenset[str] = frozenset({"critical", "high", "medium"})
+
+
+class ReviewFinding(_Artifact):
+    severity: ReviewSeverity
+    category: ReviewCategory
+    file: str = Field(min_length=1)
+    line: int | None = Field(default=None, ge=1)
+    description: str = Field(min_length=1, description="What is wrong and how it is exploited.")
+    fix: str = Field(min_length=1, description="What the fixer should change.")
+
+
+class SecurityReview(_Artifact):
+    """The security reviewer's verdict on the diff."""
+
+    verdict: Literal["approve", "veto"]
+    summary: str = Field(min_length=1)
+    findings: list[ReviewFinding] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _verdict_matches_findings(self) -> Self:
+        blocking = [f for f in self.findings if f.severity in BLOCKING_REVIEW_SEVERITIES]
+        if self.verdict == "veto" and not blocking:
+            raise ValueError("a veto needs at least one finding of medium severity or higher")
+        if self.verdict == "approve" and any(
+            f.severity in ("critical", "high") for f in self.findings
+        ):
+            raise ValueError("cannot approve with a critical or high finding; veto instead")
+        return self

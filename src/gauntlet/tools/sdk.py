@@ -122,6 +122,13 @@ _TOOLS: dict[str, _ToolDef] = {
             ctx.out_dir, {**a, "criterion_id": a.get("criterion_id") or None}
         ),
     ),
+    "submit_review": _ToolDef(
+        "Submit your security review as a JSON string matching this JSON Schema. Call it "
+        "again to replace an earlier submission. Schema:\n" + handoff.REVIEW_SCHEMA_TEXT,
+        _schema({"review_json": "The review as a JSON object, serialized to a string."},
+                ["review_json"]),
+        lambda ctx, a: handoff.submit_review(ctx.out_dir, a["review_json"]),
+    ),
     "submit_resolution": _ToolDef(
         "Record your decision on one dispute: upheld (test unchanged), amended (you "
         "changed the test) or removed (you deleted the test). Call once per dispute.",

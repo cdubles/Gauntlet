@@ -1,4 +1,4 @@
-"""submit_spec, file_test_dispute and submit_resolution.
+"""submit_spec, file_test_dispute, submit_resolution and submit_review.
 
 Each validates its artifact with Pydantic before writing it to the session's
 output folder. Validation errors go back to the agent so it can correct them.
@@ -10,10 +10,11 @@ from typing import Any
 
 from pydantic import BaseModel, ValidationError
 
-from gauntlet.artifacts import DisputeResolution, Spec, TestDispute
+from gauntlet.artifacts import DisputeResolution, SecurityReview, Spec, TestDispute
 from gauntlet.tools.files import ToolResult
 
 SPEC_FILE = "spec.json"
+REVIEW_FILE = "review.json"
 DISPUTES_DIR = "disputes"
 RESOLUTIONS_DIR = "resolutions"
 
@@ -66,9 +67,26 @@ def submit_resolution(out_dir: Path, fields: dict[str, Any]) -> ToolResult:
     return ToolResult(f"resolution {path.stem} recorded ({resolution.verdict})")
 
 
+def submit_review(out_dir: Path, review_json: str) -> ToolResult:
+    try:
+        review = SecurityReview.model_validate_json(review_json)
+    except ValidationError as exc:
+        return ToolResult(_errors(exc), is_error=True)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / REVIEW_FILE).write_text(review.model_dump_json(indent=2), encoding="utf-8")
+    return ToolResult(f"review accepted: {review.verdict}, {len(review.findings)} findings")
+
+
 def load_spec(out_dir: Path) -> Spec | None:
     path = out_dir / SPEC_FILE
     return Spec.model_validate_json(path.read_text(encoding="utf-8")) if path.is_file() else None
+
+
+def load_review(out_dir: Path) -> SecurityReview | None:
+    path = out_dir / REVIEW_FILE
+    if not path.is_file():
+        return None
+    return SecurityReview.model_validate_json(path.read_text(encoding="utf-8"))
 
 
 def load_disputes(out_dir: Path) -> list[TestDispute]:
@@ -86,3 +104,4 @@ def load_resolutions(out_dir: Path) -> list[DisputeResolution]:
 
 
 SPEC_SCHEMA_TEXT = json.dumps(Spec.model_json_schema(), indent=1)
+REVIEW_SCHEMA_TEXT = json.dumps(SecurityReview.model_json_schema(), indent=1)
