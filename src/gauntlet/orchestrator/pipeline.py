@@ -2,7 +2,7 @@
 
 Config A: one agent implements the request.
 Config B: planner -> blind tester -> builder -> test gate -> fixer loop.
-(Config C adds the security gate after the test gate.)
+Config C: config B plus the security gate (scanners + reviewer) after the test gate.
 
 Agents never choose the next step: this module does, in plain code.
 
@@ -14,6 +14,7 @@ Layout of one run:
     runs/<run_id>/out/trace.jsonl     every event, from the host and the containers
     runs/<run_id>/out/<session>/      job.json, session.json and handoff artifacts
                                       (spec.json, disputes/, resolutions/) per session
+    runs/<run_id>/out/security-N.json config C: scanner findings and review for gate pass N
     runs/<run_id>/out/diff.patch      everything changed in repo/
     runs/<run_id>/out/result.json     the scored outcome
 """
@@ -31,13 +32,22 @@ from gauntlet import config
 from gauntlet.adapters import get_adapter
 from gauntlet.adapters.base import LanguageAdapter
 from gauntlet.agents.runner import AgentJob
-from gauntlet.artifacts import DisputeResolution
+from gauntlet.artifacts import DisputeResolution, Spec
 from gauntlet.evals.scoring import TestOutcome, run_hidden_tests, run_own_tests
 from gauntlet.evals.tasks import EvalTask
 from gauntlet.orchestrator import prompts
 from gauntlet.sandbox.container import run_agent
 from gauntlet.sandbox.worktree import COPY_IGNORE, create_run_repo, diff_since_start, remove_tree
-from gauntlet.tools.handoff import SPEC_FILE, load_disputes, load_resolutions, load_spec
+from gauntlet.security.gate import GateDecision
+from gauntlet.security.scanners import run_scanners
+from gauntlet.tools.handoff import (
+    REVIEW_FILE,
+    SPEC_FILE,
+    load_disputes,
+    load_resolutions,
+    load_review,
+    load_spec,
+)
 from gauntlet.tracing.writer import TraceWriter
 
 RUNS_DIR = config.REPO_ROOT / "runs"
@@ -45,8 +55,8 @@ ORCHESTRATOR = "orchestrator"
 
 RunStatus = Literal["passed", "failed", "error"]
 StopReason = Literal[
-    "agent_finished", "tests_pass", "fix_cap", "dispute_cap", "budget", "timeout",
-    "planner_failed", "no_tests",
+    "agent_finished", "tests_pass", "gates_pass", "fix_cap", "dispute_cap", "veto_cap",
+    "budget", "timeout", "planner_failed", "no_tests", "scanner_failed", "reviewer_failed",
 ]
 
 
@@ -78,6 +88,9 @@ class RunResult:
     dispute_rounds: int
     diff_lines: int
     run_dir: str
+    security_fixes: int = 0
+    security_checks: list[dict[str, Any]] = field(default_factory=list)
+    """Config C: one entry per security gate pass, with which layer vetoed."""
     notes: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
@@ -101,6 +114,7 @@ class _Run:
     tokens_out: int = 0
     agent_ms: int = 0
     sessions: list[str] = field(default_factory=list)
+    security_checks: list[dict[str, Any]] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
 
     @property
@@ -209,8 +223,42 @@ def _sync_tests(run: _Run) -> None:
             shutil.copytree(source, run.repo / folder, ignore=COPY_IGNORE)
 
 
+def _security_gate(run: _Run, spec: Spec, after: str) -> GateDecision:
+    """Scanners, then the reviewer, each judging the change on its own."""
+    scan = run_scanners(run.repo, run.adapter)
+    if scan.errors:
+        run.notes += scan.errors[:5]
+        run.tracer.emit(ORCHESTRATOR, "gate_result", data={
+            "gate": "security", "after": after, "passed": False, "error": "scanner_failed",
+        })
+        raise _StopRun("scanner_failed")
+
+    diff = diff_since_start(run.repo, exclude=run.adapter.test_dirs)
+    _handoff(run, after, "reviewer")
+    name, _ = _session(run, "reviewer", prompts.reviewer(run.request, spec, diff), run.repo)
+    review = load_review(run.out / name)
+    if review is None:
+        run.tracer.emit(ORCHESTRATOR, "gate_result", data={
+            "gate": "security", "after": after, "passed": False, "error": "reviewer_failed",
+        })
+        raise _StopRun("reviewer_failed")
+
+    decision = GateDecision(scan=scan, review=review)
+    check = {"after": after, "reviewer_session": name, **decision.trace_data()}
+    run.security_checks.append(check)
+    run.tracer.emit(
+        ORCHESTRATOR, "gate_result", payload_ref=f"{name}/{REVIEW_FILE}",
+        data={"gate": "security", **check},
+    )
+    detail = {"after": after, "scan": scan.to_dict(), "review": review.model_dump()}
+    (run.out / f"security-{len(run.security_checks)}.json").write_text(
+        json.dumps(detail, indent=2), encoding="utf-8"
+    )
+    return decision
+
+
 def _finish(run: _Run, *, shipped: bool, stop_reason: StopReason, fix_attempts: int = 0,
-            dispute_rounds: int = 0) -> RunResult:
+            dispute_rounds: int = 0, security_fixes: int = 0) -> RunResult:
     diff = diff_since_start(run.repo)
     (run.out / "diff.patch").write_text(diff, encoding="utf-8")
 
@@ -231,7 +279,7 @@ def _finish(run: _Run, *, shipped: bool, stop_reason: StopReason, fix_attempts: 
         cost_usd=round(run.spent_usd, 6), tokens_in=run.tokens_in, tokens_out=run.tokens_out,
         agent_duration_ms=run.agent_ms, sessions=run.sessions, fix_attempts=fix_attempts,
         dispute_rounds=dispute_rounds, diff_lines=diff.count("\n"), run_dir=str(run.run_dir),
-        notes=run.notes,
+        security_fixes=security_fixes, security_checks=run.security_checks, notes=run.notes,
     )
     run.tracer.emit(ORCHESTRATOR, "end", cost_usd=result.cost_usd, data={
         "status": status, "shipped": shipped, "stop_reason": stop_reason,
@@ -264,10 +312,28 @@ def run_gauntlet(
     timeout_s: float = config.RUN_TIMEOUT_S,
 ) -> RunResult:
     """Config B: planner, blind tester, builder, test gate, capped fixer loop."""
-    run = _start_run(task, "B", budget_usd, timeout_s)
+    return _gauntlet(task, "B", security=False, budget_usd=budget_usd, timeout_s=timeout_s)
+
+
+def run_secure_gauntlet(
+    task: EvalTask,
+    *,
+    budget_usd: float = config.DEFAULT_RUN_BUDGET_USD,
+    timeout_s: float = config.RUN_TIMEOUT_S,
+) -> RunResult:
+    """Config C: config B plus the security gate. A fix after a veto goes back through
+    the test gate and then the security gate again."""
+    return _gauntlet(task, "C", security=True, budget_usd=budget_usd, timeout_s=timeout_s)
+
+
+def _gauntlet(
+    task: EvalTask, config_name: str, *, security: bool, budget_usd: float, timeout_s: float
+) -> RunResult:
+    run = _start_run(task, config_name, budget_usd, timeout_s)
     shipped = False
     fix_attempts = 0
     dispute_rounds = 0
+    security_fixes = 0
     stop: StopReason
 
     try:
@@ -315,19 +381,40 @@ def run_gauntlet(
             run.tracer.emit(ORCHESTRATOR, "gate_result", data={
                 "gate": "tests", "after": last_name, **gate.to_dict(),
             })
-            if gate.passed:
+            if not gate.passed:
+                if fix_attempts >= config.MAX_FIX_ATTEMPTS:
+                    raise _StopRun("fix_cap")
+                fix_attempts += 1
+                _handoff(run, "test_gate", "fixer")
+                last_name, last = _session(
+                    run, "fixer",
+                    prompts.fixer(
+                        run.request, spec, failure_output=gate.output_tail,
+                        previous_summary=str(last.get("summary", "")), resolutions=resolutions,
+                    ),
+                    run.repo,
+                )
+                continue
+            if not security:
                 shipped = True
                 stop = "tests_pass"
                 break
-            if fix_attempts >= config.MAX_FIX_ATTEMPTS:
-                raise _StopRun("fix_cap")
-            fix_attempts += 1
-            _handoff(run, "test_gate", "fixer")
+
+            # 4. Config C: the security gate, only on a change whose tests pass.
+            decision = _security_gate(run, spec, after=last_name)
+            if decision.passed:
+                shipped = True
+                stop = "gates_pass"
+                break
+            if security_fixes >= config.MAX_SECURITY_FIXES:
+                raise _StopRun("veto_cap")
+            security_fixes += 1
+            _handoff(run, "security_gate", "fixer")
             last_name, last = _session(
                 run, "fixer",
-                prompts.fixer(
-                    run.request, spec, failure_output=gate.output_tail,
-                    previous_summary=str(last.get("summary", "")), resolutions=resolutions,
+                prompts.fixer_security(
+                    run.request, spec, findings=decision.for_fixer(),
+                    previous_summary=str(last.get("summary", "")),
                 ),
                 run.repo,
             )
@@ -335,4 +422,4 @@ def run_gauntlet(
         stop = exc.reason
 
     return _finish(run, shipped=shipped, stop_reason=stop, fix_attempts=fix_attempts,
-                   dispute_rounds=dispute_rounds)
+                   dispute_rounds=dispute_rounds, security_fixes=security_fixes)

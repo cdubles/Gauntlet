@@ -71,3 +71,35 @@ def fixer(
         + failure_output.strip() + "\n```\n\nFind the cause and fix it."
     )
     return "\n\n".join(parts)
+
+
+REVIEW_DIFF_MAX_CHARS = 60_000
+
+
+def reviewer(request: str, spec: Spec, diff: str) -> str:
+    if len(diff) > REVIEW_DIFF_MAX_CHARS:
+        diff = (
+            diff[:REVIEW_DIFF_MAX_CHARS]
+            + "\n... (diff truncated; read the changed files for the rest)"
+        )
+    return (
+        f"{_request_block(request)}\n\n{_spec_block(spec)}\n\n"
+        "The change to review (test folders left out; you may read them):\n```diff\n"
+        + diff.strip() + "\n```\n\nReview it for security problems and submit your verdict."
+    )
+
+
+def fixer_security(
+    request: str, spec: Spec, *, findings: str, previous_summary: str
+) -> str:
+    parts = [_request_block(request), _spec_block(spec)]
+    if previous_summary:
+        parts.append(
+            "What the previous agent said it did:\n<summary>\n"
+            + previous_summary.strip() + "\n</summary>"
+        )
+    parts.append(
+        "The tests pass, but the security gate vetoed the change. Fix every finding "
+        "below, keeping the spec's behavior and all tests passing:\n" + findings.strip()
+    )
+    return "\n\n".join(parts)

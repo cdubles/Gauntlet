@@ -148,7 +148,10 @@ def eval_run(
     task_id: Annotated[str, typer.Argument(help="The task to run.")],
     config_name: Annotated[
         str,
-        typer.Option("--config", help="A: single agent. B: gauntlet without security gate."),
+        typer.Option(
+            "--config",
+            help="A: single agent. B: gauntlet without the security gate. C: full gauntlet.",
+        ),
     ] = "A",
     budget: Annotated[
         float, typer.Option(help="Dollar cap for the whole run.")
@@ -157,9 +160,13 @@ def eval_run(
 ) -> None:
     """Run one eval task under a config and score it against the hidden tests."""
     from gauntlet.evals.tasks import TASKS_DIR, TaskError, load_task
-    from gauntlet.orchestrator.pipeline import run_gauntlet, run_single_agent
+    from gauntlet.orchestrator.pipeline import (
+        run_gauntlet,
+        run_secure_gauntlet,
+        run_single_agent,
+    )
 
-    runners = {"A": run_single_agent, "B": run_gauntlet}
+    runners = {"A": run_single_agent, "B": run_gauntlet, "C": run_secure_gauntlet}
     config_name = config_name.upper()
     if config_name not in runners:
         typer.echo(f"Config {config_name} is not implemented yet.", err=True)
@@ -191,6 +198,16 @@ def eval_run(
         typer.echo(
             f"Loops:        {result.fix_attempts} fix attempts, "
             f"{result.dispute_rounds} dispute rounds"
+            + (f", {result.security_fixes} security fixes" if config_name == "C" else "")
+        )
+    for i, check in enumerate(result.security_checks, start=1):
+        blocking = check["scanner"]["blocking"]
+        reviewer = check["reviewer"]
+        typer.echo(
+            f"Security {i}:   after {check['after']}: vetoed by {check['vetoed_by']} "
+            f"(scanner: {len(blocking)} blocking"
+            + (f" {', '.join(blocking)}" if blocking else "")
+            + f"; reviewer: {reviewer['verdict']}, {len(reviewer['findings'])} findings)"
         )
     typer.echo(f"Cost:         ${result.cost_usd:.4f}")
     typer.echo(f"Tokens:       {result.tokens_in:,} in, {result.tokens_out:,} out")

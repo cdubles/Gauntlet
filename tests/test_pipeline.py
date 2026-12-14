@@ -15,6 +15,7 @@ import pytest
 from gauntlet.evals.scoring import TestOutcome
 from gauntlet.evals.tasks import TASKS_DIR, load_task
 from gauntlet.orchestrator import pipeline
+from gauntlet.security.scanners import ScanFinding, ScanResult
 
 SPEC = {
     "summary": "Add labels.",
@@ -25,6 +26,18 @@ DISPUTE = {
     "test_file": "tests/test_labels.py", "test_name": "test_x",
     "spec_quote": "201 with labels.", "reason": "The test expects 200.",
 }
+REVIEW_VETO = {
+    "verdict": "veto", "summary": "IDOR.",
+    "findings": [{
+        "severity": "high", "category": "authorization", "file": "app/labels.py",
+        "line": 1, "description": "Any member can label any issue.",
+        "fix": "CHECK-OWNERSHIP before changing labels.",
+    }],
+}
+REVIEW_APPROVE = {"verdict": "approve", "summary": "Fine.", "findings": []}
+SCANNER_HIT = ScanFinding(
+    "bandit", "B608", "medium", "medium", "app/labels.py", 1, "SQL injection."
+)
 RESOLUTION = {
     "test_file": "tests/test_labels.py", "test_name": "test_x",
     "verdict": "amended", "reason": "Spec says 201.",
@@ -46,6 +59,9 @@ class Script:
     gate_results: list[bool] = field(default_factory=lambda: [True])
     dispute_after: set[str] = field(default_factory=set)
     cost_per_session: float = 0.10
+    reviews: list[str] = field(default_factory=lambda: ["approve"])
+    """Config C: each reviewer session's verdict: approve, veto, or none (no review)."""
+    scanner_blocks: list[bool] = field(default_factory=lambda: [False])
     calls: list[tuple[str, Path, str]] = field(default_factory=list)
 
 
@@ -54,6 +70,8 @@ def fake(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Callable[[Script], 
     def install(script: Script) -> None:
         monkeypatch.setattr(pipeline, "RUNS_DIR", tmp_path / "runs")
         gate = iter(script.gate_results)
+        reviews = iter(script.reviews)
+        scans = iter(script.scanner_blocks)
 
         def fake_session(
             run: pipeline._Run, role: str, prompt: str, workspace: Path
@@ -82,6 +100,11 @@ def fake(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Callable[[Script], 
                     (out / "disputes" / "01.json").write_text(
                         json.dumps(DISPUTE), encoding="utf-8"
                     )
+            if role == "reviewer":
+                verdict = next(reviews)
+                if verdict != "none":
+                    review = REVIEW_VETO if verdict == "veto" else REVIEW_APPROVE
+                    (out / "review.json").write_text(json.dumps(review), encoding="utf-8")
             run.spent_usd += script.cost_per_session
             return name, {"ok": True, "summary": f"{name} summary", "cost_usd": 0.1}
 
@@ -92,7 +115,12 @@ def fake(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Callable[[Script], 
                 return _outcome(True)  # the informational run in _finish
             return _outcome(next(gate))
 
+        def fake_scanners(repo: Path, adapter: object) -> ScanResult:
+            return ScanResult(files=["app/labels.py"],
+                              findings=[SCANNER_HIT] if next(scans) else [])
+
         monkeypatch.setattr(pipeline, "_session", fake_session)
+        monkeypatch.setattr(pipeline, "run_scanners", fake_scanners)
         monkeypatch.setattr(pipeline, "run_own_tests", fake_own_tests)
         monkeypatch.setattr(pipeline, "run_hidden_tests", lambda *a: _outcome(True))
 
@@ -101,6 +129,12 @@ def fake(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Callable[[Script], 
 
 def _run(budget: float = 5.0) -> pipeline.RunResult:
     return pipeline.run_gauntlet(load_task(TASKS_DIR / "py-issue-labels"), budget_usd=budget)
+
+
+def _run_c(budget: float = 10.0) -> pipeline.RunResult:
+    return pipeline.run_secure_gauntlet(
+        load_task(TASKS_DIR / "py-issue-labels"), budget_usd=budget
+    )
 
 
 def test_happy_path_ships(fake: Callable[[Script], None]) -> None:
@@ -183,3 +217,98 @@ def test_budget_ends_the_run(fake: Callable[[Script], None]) -> None:
     assert result.sessions == ["planner-1", "tester-1", "builder-1", "fixer-1"]
     assert result.stop_reason == "budget"
     assert not result.shipped
+
+
+# Config C: the security gate.
+
+
+def test_config_b_never_runs_the_security_gate(fake: Callable[[Script], None]) -> None:
+    script = Script(gate_results=[True], scanner_blocks=[], reviews=[])
+    fake(script)  # empty scripts: any scan or review would raise StopIteration
+    result = _run()
+    assert result.stop_reason == "tests_pass" and result.security_checks == []
+
+
+def test_c_ships_when_both_layers_pass(fake: Callable[[Script], None]) -> None:
+    fake(Script(gate_results=[True], reviews=["approve"], scanner_blocks=[False]))
+    result = _run_c()
+    assert result.sessions == ["planner-1", "tester-1", "builder-1", "reviewer-1"]
+    assert (result.shipped, result.stop_reason, result.status) == (True, "gates_pass", "passed")
+    (check,) = result.security_checks
+    assert (check["after"], check["vetoed_by"]) == ("builder-1", "none")
+    assert (Path(result.run_dir) / "out" / "security-1.json").is_file()
+
+
+def test_reviewer_veto_goes_to_the_fixer_then_both_gates_again(
+    fake: Callable[[Script], None],
+) -> None:
+    script = Script(gate_results=[True, True], reviews=["veto", "approve"],
+                    scanner_blocks=[False, False])
+    fake(script)
+    result = _run_c()
+    assert result.sessions == [
+        "planner-1", "tester-1", "builder-1", "reviewer-1", "fixer-1", "reviewer-2",
+    ]
+    assert (result.security_fixes, result.fix_attempts) == (1, 0)
+    assert [c["vetoed_by"] for c in result.security_checks] == ["reviewer", "none"]
+    assert result.security_checks[1]["after"] == "fixer-1"
+    fixer_prompt = next(p for n, _, p in script.calls if n == "fixer-1")
+    assert "CHECK-OWNERSHIP" in fixer_prompt and "builder-1 summary" in fixer_prompt
+    assert result.shipped
+
+
+def test_scanner_veto_is_attributed_and_the_reviewer_never_sees_it(
+    fake: Callable[[Script], None],
+) -> None:
+    script = Script(gate_results=[True, True], reviews=["approve", "approve"],
+                    scanner_blocks=[True, False])
+    fake(script)
+    result = _run_c()
+    first, second = result.security_checks
+    assert (first["vetoed_by"], first["scanner"]["blocking"]) == ("scanner", ["bandit:B608"])
+    assert second["vetoed_by"] == "none"
+    assert "B608" in next(p for n, _, p in script.calls if n == "fixer-1")
+    for name, _, prompt in script.calls:
+        if name.startswith("reviewer"):
+            assert "B608" not in prompt and "SQL injection" not in prompt
+
+
+def test_both_layers_vetoing_is_recorded_as_both(fake: Callable[[Script], None]) -> None:
+    fake(Script(gate_results=[True, True], reviews=["veto", "approve"],
+                scanner_blocks=[True, False]))
+    result = _run_c()
+    assert result.security_checks[0]["vetoed_by"] == "both"
+
+
+def test_security_fix_that_breaks_tests_goes_through_the_test_gate_first(
+    fake: Callable[[Script], None],
+) -> None:
+    script = Script(gate_results=[True, False, True], reviews=["veto", "approve"],
+                    scanner_blocks=[False, False])
+    fake(script)
+    result = _run_c()
+    assert result.sessions == [
+        "planner-1", "tester-1", "builder-1", "reviewer-1", "fixer-1", "fixer-2",
+        "reviewer-2",
+    ]
+    assert (result.security_fixes, result.fix_attempts) == (1, 1)
+    assert "assert 200 == 201" in next(p for n, _, p in script.calls if n == "fixer-2")
+    assert result.security_checks[-1]["after"] == "fixer-2"
+    assert result.shipped
+
+
+def test_veto_cap_ends_the_run(fake: Callable[[Script], None]) -> None:
+    fake(Script(gate_results=[True] * 10, reviews=["veto"] * 10, scanner_blocks=[False] * 10))
+    result = _run_c()
+    assert result.security_fixes == 2
+    assert [s for s in result.sessions if s.startswith("reviewer")] == [
+        "reviewer-1", "reviewer-2", "reviewer-3",
+    ]
+    assert (result.shipped, result.stop_reason, result.status) == (False, "veto_cap", "failed")
+
+
+def test_missing_review_fails_closed(fake: Callable[[Script], None]) -> None:
+    fake(Script(gate_results=[True], reviews=["none"], scanner_blocks=[False]))
+    result = _run_c()
+    assert (result.shipped, result.stop_reason) == (False, "reviewer_failed")
+    assert result.security_checks == []
