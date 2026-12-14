@@ -8,7 +8,7 @@ import os
 import shutil
 import stat
 import subprocess
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 
 COPY_IGNORE = shutil.ignore_patterns(
@@ -61,10 +61,31 @@ def create_run_repo(fixture: Path, dest: Path, setup_patch: Path | None = None) 
     git(dest, *_AUTHOR, "commit", "--quiet", "--message", "run start", check=True)
 
 
-def diff_since_start(repo: Path) -> str:
-    """Everything changed since the start commit, including new files."""
+def _excludes(exclude: Sequence[str]) -> list[str]:
+    return ["--", ".", *(f":(exclude){path}" for path in exclude)] if exclude else []
+
+
+def diff_since_start(repo: Path, *, exclude: Sequence[str] = (), context: int = 3) -> str:
+    """Everything changed since the start commit, including new files.
+
+    exclude: paths (relative to the repo root) to leave out, such as test folders.
+    context: lines of context around each change; 0 gives only the changed lines.
+    """
     git(repo, "add", "--all", check=True)
-    return git(repo, "diff", "--cached", "HEAD", check=True).stdout
+    return git(
+        repo, "diff", "--cached", f"--unified={context}", "HEAD", *_excludes(exclude),
+        check=True,
+    ).stdout
+
+
+def changed_files(repo: Path, *, exclude: Sequence[str] = ()) -> list[str]:
+    """Files added or modified since the start commit (not deleted ones)."""
+    git(repo, "add", "--all", check=True)
+    out = git(
+        repo, "diff", "--cached", "--name-only", "--diff-filter=AM", "HEAD",
+        *_excludes(exclude), check=True,
+    ).stdout
+    return [line for line in out.splitlines() if line]
 
 
 def apply_patch(repo: Path, patch: Path) -> None:
