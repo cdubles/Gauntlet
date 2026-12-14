@@ -1,8 +1,13 @@
 """Python adapter: pytest, mypy, Bandit."""
 
+from collections.abc import Sequence
 from pathlib import Path
 
 from gauntlet import config
+
+SCANNERS_BIN = "/opt/scanners/bin"
+"""The scanners' own virtualenv in the sandbox image, apart from the repo's packages."""
+SEMGREP_RULES = "/opt/semgrep-rules/python.yml"
 
 
 class PythonAdapter:
@@ -14,6 +19,7 @@ class PythonAdapter:
         "run_typecheck runs mypy; keep type hints on every function. "
         "Follow the conventions in the README and the existing code."
     )
+    source_suffixes: tuple[str, ...] = (".py",)
 
     def detect(self, repo: Path) -> bool:
         return (repo / "pyproject.toml").is_file() or (repo / "requirements.txt").is_file()
@@ -35,3 +41,16 @@ class PythonAdapter:
             "--confcutdir", hidden_dir,
             hidden_dir,
         ]
+
+    def scanner_commands(self, files: Sequence[str]) -> dict[str, list[str]]:
+        return {
+            "bandit": [
+                f"{SCANNERS_BIN}/bandit", "--format", "json", "--ignore-nosec",
+                *files,
+            ],
+            "semgrep": [
+                f"{SCANNERS_BIN}/semgrep", "scan", "--config", SEMGREP_RULES, "--json",
+                "--metrics", "off", "--disable-version-check", "--disable-nosem", "--quiet",
+                *files,
+            ],
+        }
