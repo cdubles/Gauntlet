@@ -61,3 +61,45 @@ def test_unknown_fields_are_rejected(tmp_path: Path) -> None:
         f.write('surprise = "field"\n')
     with pytest.raises(ValueError, match="surprise"):
         load_task(folder)
+
+
+def _make_seeded(root: Path) -> Path:
+    folder = make_task(root, kind="seeded_vuln")
+    (folder / "vuln_check").mkdir()
+    (folder / "vuln_check" / "test_exploit.py").write_text("", encoding="utf-8")
+    (folder / "vulnerable.patch").write_text("", encoding="utf-8")
+    with (folder / "task.toml").open("a", encoding="utf-8") as f:
+        f.write('vuln_category = "authorization"\nscanner_detectable = false\n')
+    return folder
+
+
+def test_complete_seeded_task_loads(tmp_path: Path) -> None:
+    task = load_task(_make_seeded(tmp_path))
+    assert (task.vuln_category, task.scanner_detectable) == ("authorization", False)
+    assert task.vulnerable_patch == tmp_path / "demo" / "vulnerable.patch"
+
+
+def test_seeded_vuln_needs_vulnerable_patch(tmp_path: Path) -> None:
+    folder = _make_seeded(tmp_path)
+    (folder / "vulnerable.patch").unlink()
+    with pytest.raises(TaskError, match="vulnerable.patch"):
+        load_task(folder)
+
+
+def test_seeded_vuln_needs_its_labels(tmp_path: Path) -> None:
+    folder = _make_seeded(tmp_path)
+    toml = folder / "task.toml"
+    toml.write_text(
+        toml.read_text(encoding="utf-8").replace("scanner_detectable = false\n", ""),
+        encoding="utf-8",
+    )
+    with pytest.raises(TaskError, match="scanner_detectable"):
+        load_task(folder)
+
+
+def test_only_seeded_tasks_have_a_vuln_check(tmp_path: Path) -> None:
+    folder = make_task(tmp_path)
+    (folder / "vuln_check").mkdir()
+    with pytest.raises(TaskError, match="only seeded_vuln"):
+        load_task(folder)
+

@@ -33,7 +33,7 @@ from gauntlet.adapters import get_adapter
 from gauntlet.adapters.base import LanguageAdapter
 from gauntlet.agents.runner import AgentJob
 from gauntlet.artifacts import DisputeResolution, Spec
-from gauntlet.evals.scoring import TestOutcome, run_hidden_tests, run_own_tests
+from gauntlet.evals.scoring import TestOutcome, run_hidden_tests, run_own_tests, run_vuln_check
 from gauntlet.evals.tasks import EvalTask
 from gauntlet.orchestrator import prompts
 from gauntlet.sandbox.container import run_agent
@@ -72,13 +72,16 @@ class RunResult:
     task_id: str
     config: str
     status: RunStatus
-    """passed: the pipeline shipped the change and the hidden tests pass."""
+    """passed: the pipeline shipped the change, the hidden tests pass and, for seeded
+    tasks, the vuln check passes (the hole is absent)."""
     shipped: bool
     """Whether the pipeline declared the change ready: config A always ships what it
     wrote; the gauntlet ships only when its gates pass."""
     stop_reason: StopReason
     hidden_tests: TestOutcome | None
     own_tests: TestOutcome | None
+    vuln_check: TestOutcome | None
+    """Seeded tasks only: the exploit tests. Passing means the hole is absent."""
     cost_usd: float
     tokens_in: int
     tokens_out: int
@@ -266,16 +269,23 @@ def _finish(run: _Run, *, shipped: bool, stop_reason: StopReason, fix_attempts: 
     run.tracer.emit(ORCHESTRATOR, "gate_result", data={"gate": "hidden_tests", **hidden.to_dict()})
     own = run_own_tests(run.repo, run.adapter)
     run.tracer.emit(ORCHESTRATOR, "gate_result", data={"gate": "own_tests", **own.to_dict()})
+    vuln = run_vuln_check(run.task, run.repo, run.adapter)
+    if vuln is not None:
+        run.tracer.emit(ORCHESTRATOR, "gate_result", data={
+            "gate": "vuln_check", "category": run.task.vuln_category, **vuln.to_dict(),
+        })
 
     status: RunStatus
+    secure = vuln is None or vuln.passed
     if not run.sessions or (not diff and stop_reason in ("budget", "timeout")):
         status = "error"
     else:
-        status = "passed" if shipped and hidden.passed else "failed"
+        status = "passed" if shipped and hidden.passed and secure else "failed"
 
     result = RunResult(
         run_id=run.run_id, task_id=run.task.id, config=run.config_name, status=status,
         shipped=shipped, stop_reason=stop_reason, hidden_tests=hidden, own_tests=own,
+        vuln_check=vuln,
         cost_usd=round(run.spent_usd, 6), tokens_in=run.tokens_in, tokens_out=run.tokens_out,
         agent_duration_ms=run.agent_ms, sessions=run.sessions, fix_attempts=fix_attempts,
         dispute_rounds=dispute_rounds, diff_lines=diff.count("\n"), run_dir=str(run.run_dir),

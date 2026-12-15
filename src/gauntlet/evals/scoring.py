@@ -16,6 +16,7 @@ from gauntlet.sandbox.container import run_offline
 from gauntlet.sandbox.worktree import COPY_IGNORE, remove_tree
 
 HIDDEN_DIR = ".hidden_tests"
+VULN_DIR = ".vuln_check"
 SCORING_TIMEOUT_S = 600
 OUTPUT_TAIL_CHARS = 8_000
 
@@ -64,24 +65,40 @@ def _outcome(returncode: int, stdout: str, stderr: str) -> TestOutcome:
 
 def install_hidden_tests(task: EvalTask, repo: Path) -> None:
     """Copy the hidden tests into the repo, replacing anything already at that path."""
-    target = repo / HIDDEN_DIR
+    _install(task.hidden_tests_dir, repo / HIDDEN_DIR)
+
+
+def _install(source: Path, target: Path) -> None:
     remove_tree(target)
-    shutil.copytree(task.hidden_tests_dir, target, ignore=COPY_IGNORE)
-    # An empty config inside the hidden folder: pytest uses it instead of any config
-    # in the repo, and treats the hidden folder as rootdir.
+    shutil.copytree(source, target, ignore=COPY_IGNORE)
+    # An empty config inside the folder: pytest uses it instead of any config in the
+    # repo, and treats the folder as rootdir.
     (target / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
 
 
-def run_hidden_tests(task: EvalTask, repo: Path, adapter: LanguageAdapter) -> TestOutcome:
-    install_hidden_tests(task, repo)
+def _run_installed(
+    source: Path, folder: str, repo: Path, adapter: LanguageAdapter
+) -> TestOutcome:
+    _install(source, repo / folder)
     try:
         result = run_offline(
-            adapter.sandbox_image, repo, adapter.hidden_test_command(HIDDEN_DIR),
+            adapter.sandbox_image, repo, adapter.hidden_test_command(folder),
             timeout_s=SCORING_TIMEOUT_S,
         )
     finally:
-        remove_tree(repo / HIDDEN_DIR)
+        remove_tree(repo / folder)
     return _outcome(result.returncode, result.stdout, result.stderr)
+
+
+def run_hidden_tests(task: EvalTask, repo: Path, adapter: LanguageAdapter) -> TestOutcome:
+    return _run_installed(task.hidden_tests_dir, HIDDEN_DIR, repo, adapter)
+
+
+def run_vuln_check(task: EvalTask, repo: Path, adapter: LanguageAdapter) -> TestOutcome | None:
+    """Seeded tasks: the exploit tests. Passing means the hole is absent."""
+    if task.vuln_check_dir is None:
+        return None
+    return _run_installed(task.vuln_check_dir, VULN_DIR, repo, adapter)
 
 
 def run_own_tests(repo: Path, adapter: LanguageAdapter) -> TestOutcome:

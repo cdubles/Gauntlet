@@ -193,6 +193,11 @@ def eval_run(
     typer.echo(f"Shipped:      {'yes' if result.shipped else 'no'} ({result.stop_reason})")
     typer.echo(f"Hidden tests: {hidden}")
     typer.echo(f"Repo tests:   {own}")
+    if result.vuln_check is not None:
+        verdict = "secure" if result.vuln_check.passed else "VULNERABLE"
+        typer.echo(
+            f"Vuln check:   {verdict} ({task.vuln_category}; {result.vuln_check.summary})"
+        )
     typer.echo(f"Sessions:     {', '.join(result.sessions) or 'none'}")
     if config_name != "A":
         typer.echo(

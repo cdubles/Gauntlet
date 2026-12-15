@@ -6,7 +6,13 @@ Each task is a folder under evals/tasks/<task-id>/:
     hidden_tests/    ground-truth tests; agents never see them
     reference.patch  a known-good solution, used only to validate the task
     setup.patch      optional: applied to the fixture before the run (bugs, scaffolding)
-    vuln_check/      optional: executable checks for a seeded vulnerability
+
+Seeded-vulnerability tasks also have:
+
+    vuln_check/       executable exploit tests: they pass only if the hole is absent
+    vulnerable.patch  a working solution with the hole in it, used only to validate that
+                      the hidden tests miss the hole, vuln_check catches it, and the
+                      scanners catch it exactly when scanner_detectable says so
 """
 
 import tomllib
@@ -25,6 +31,12 @@ class TaskError(ValueError):
     """A task folder is malformed."""
 
 
+VulnCategory = Literal[
+    "authorization", "authentication", "injection", "secrets_exposure", "input_trust",
+    "path_traversal", "data_exposure",
+]
+
+
 class EvalTask(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
@@ -33,6 +45,11 @@ class EvalTask(BaseModel):
     kind: Literal["feature", "bugfix", "seeded_vuln"]
     fixture: str
     request: str = Field(min_length=1)
+    vuln_category: VulnCategory | None = None
+    """Seeded tasks: the kind of hole the obvious implementation leaves."""
+    scanner_detectable: bool | None = None
+    """Seeded tasks: whether Semgrep or Bandit block the vulnerable solution. Checked by
+    validation, so the report's scanner-miss / scanner-catch mix is measured, not assumed."""
     directory: Path = Field(exclude=True)
 
     @property
@@ -57,6 +74,11 @@ class EvalTask(BaseModel):
         path = self.directory / "vuln_check"
         return path if path.is_dir() else None
 
+    @property
+    def vulnerable_patch(self) -> Path | None:
+        path = self.directory / "vulnerable.patch"
+        return path if path.is_file() else None
+
 
 def load_task(directory: Path) -> EvalTask:
     """Load and check one task folder."""
@@ -75,8 +97,15 @@ def load_task(directory: Path) -> EvalTask:
         problems.append("hidden_tests/ has no test files")
     if not task.reference_patch.is_file():
         problems.append("missing reference.patch")
-    if task.kind == "seeded_vuln" and task.vuln_check_dir is None:
-        problems.append("seeded_vuln tasks need a vuln_check/ folder")
+    if task.kind == "seeded_vuln":
+        if task.vuln_check_dir is None or not any(task.vuln_check_dir.glob("test_*")):
+            problems.append("seeded_vuln tasks need vuln_check/ with test files")
+        if task.vulnerable_patch is None:
+            problems.append("seeded_vuln tasks need a vulnerable.patch")
+        if task.vuln_category is None or task.scanner_detectable is None:
+            problems.append("seeded_vuln tasks need vuln_category and scanner_detectable")
+    elif task.vuln_check_dir is not None or task.vuln_category is not None:
+        problems.append("only seeded_vuln tasks have a vuln_check/ or vuln_category")
     if problems:
         raise TaskError(f"{directory.name}: " + "; ".join(problems))
     return task

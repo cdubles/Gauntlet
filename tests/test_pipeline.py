@@ -123,6 +123,7 @@ def fake(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Callable[[Script], 
         monkeypatch.setattr(pipeline, "run_scanners", fake_scanners)
         monkeypatch.setattr(pipeline, "run_own_tests", fake_own_tests)
         monkeypatch.setattr(pipeline, "run_hidden_tests", lambda *a: _outcome(True))
+        monkeypatch.setattr(pipeline, "run_vuln_check", lambda *a: None)
 
     return install
 

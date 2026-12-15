@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
 # Never readable or writable by any agent.
-PROTECTED_NAMES = frozenset({".git", ".hidden_tests", ".gauntlet"})
+PROTECTED_NAMES = frozenset({".git", ".hidden_tests", ".vuln_check", ".gauntlet"})
 
 
 class PathDenied(PermissionError):
