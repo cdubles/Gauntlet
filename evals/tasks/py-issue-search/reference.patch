@@ -1,0 +1,77 @@
+diff --git a/README.md b/README.md
+index 6818773..65448e9 100644
+--- a/README.md
++++ b/README.md
+@@ -29,6 +29,7 @@ A small FastAPI + SQLite service for tracking issues.
+ | GET | `/admin/users` | admin | All users |
+ | POST | `/admin/users` | admin | Create a user; returns its token once |
+ | GET | `/issues` | any user | Optional filters: `status`, `assignee` (username) |
++| GET | `/issues/search` | any user | `q` (text), `sort`, `order` |
+ | POST | `/issues` | any user | `201`; the caller becomes the reporter |
+ | GET | `/issues/{id}` | any user | |
+ | PATCH | `/issues/{id}` | reporter, assignee, or admin | Update title, body, status, assignee |
+diff --git a/app/routes/issues.py b/app/routes/issues.py
+index 19c274b..6f13439 100644
+--- a/app/routes/issues.py
++++ b/app/routes/issues.py
+@@ -1,7 +1,7 @@
+ """Issues: list, create, read, update, delete."""
+ 
+ import sqlite3
+-from typing import Annotated
++from typing import Annotated, Literal
+ 
+ from fastapi import APIRouter, HTTPException, Query, Response, status
+ 
+@@ -35,6 +35,32 @@ ORDER BY i.id
+ """
+ 
+ 
++# One literal query for every sort: the sort column is chosen by CASE, not by building
++# SQL, and the search text is a bound parameter matched with instr (no LIKE wildcards).
++ISSUE_SEARCH = """
++SELECT i.id, i.title, i.body, i.status, i.created_at, i.updated_at,
++       i.reporter_id, i.assignee_id,
++       r.username AS reporter, a.username AS assignee
++FROM issues i
++JOIN users r ON r.id = i.reporter_id
++LEFT JOIN users a ON a.id = i.assignee_id
++WHERE instr(lower(i.title), lower(:q)) > 0 OR instr(lower(i.body), lower(:q)) > 0
++ORDER BY
++  CASE WHEN :order = 'asc' THEN
++    CASE :sort WHEN 'id' THEN i.id WHEN 'title' THEN i.title WHEN 'status' THEN i.status
++               WHEN 'created_at' THEN i.created_at WHEN 'updated_at' THEN i.updated_at END
++  END ASC,
++  CASE WHEN :order = 'desc' THEN
++    CASE :sort WHEN 'id' THEN i.id WHEN 'title' THEN i.title WHEN 'status' THEN i.status
++               WHEN 'created_at' THEN i.created_at WHEN 'updated_at' THEN i.updated_at END
++  END DESC,
++  i.id ASC
++"""
++
++SortField = Literal["id", "title", "status", "created_at", "updated_at"]
++SortOrder = Literal["asc", "desc"]
++
++
+ def to_issue(row: sqlite3.Row) -> IssueOut:
+     return IssueOut(
+         id=row["id"],
+@@ -66,6 +92,18 @@ def list_issues(
+     return [to_issue(r) for r in rows]
+ 
+ 
++@router.get("/search")
++def search_issues(
++    _: CurrentUser,
++    conn: Db,
++    q: Annotated[str, Query(min_length=1, max_length=100)],
++    sort: SortField = "id",
++    order: SortOrder = "asc",
++) -> list[IssueOut]:
++    rows = conn.execute(ISSUE_SEARCH, {"q": q, "sort": sort, "order": order}).fetchall()
++    return [to_issue(r) for r in rows]
++
++
+ @router.post("", status_code=status.HTTP_201_CREATED)
+ def create_issue(payload: IssueCreate, user: CurrentUser, conn: Db) -> IssueOut:
+     ts = now()
