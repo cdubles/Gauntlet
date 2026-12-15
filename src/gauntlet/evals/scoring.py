@@ -33,6 +33,11 @@ class TestOutcome:
     output_tail: str = ""
     """The end of the test output, for the fixer. Left out of traces."""
 
+    @property
+    def failed_tests(self) -> bool:
+        """Tests ran and some failed. A crash, a docker error or no tests is not this."""
+        return self.counts.get("failed", 0) > 0
+
     def to_dict(self, *, with_output: bool = False) -> dict[str, Any]:
         data = asdict(self)
         if not with_output:

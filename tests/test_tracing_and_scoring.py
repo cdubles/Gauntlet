@@ -1,6 +1,6 @@
 from pathlib import Path
 
-from gauntlet.evals.scoring import parse_pytest_counts
+from gauntlet.evals.scoring import _outcome, parse_pytest_counts
 from gauntlet.sandbox.worktree import create_run_repo, diff_since_start
 from gauntlet.tracing.writer import TraceWriter, read_trace
 
@@ -28,6 +28,16 @@ def test_parse_pytest_counts() -> None:
     }
     assert parse_pytest_counts("no tests ran in 0.01s") == {}
     assert parse_pytest_counts("") == {}
+
+
+def test_only_real_test_failures_count_as_failing() -> None:
+    ran = _outcome(1, "F.\n1 failed, 1 passed in 0.1s\n", "")
+    assert ran.failed_tests and not ran.passed
+    # A container that never started is not a failing test suite.
+    crashed = _outcome(125, "", "docker: error during connect")
+    assert not crashed.failed_tests and not crashed.passed
+    collection_error = _outcome(2, "1 error in 0.1s\n", "")
+    assert not collection_error.failed_tests
 
 
 def test_run_repo_diff_includes_new_and_changed_files(tmp_path: Path) -> None:

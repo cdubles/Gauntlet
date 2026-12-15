@@ -57,10 +57,12 @@ def validate_task(task: EvalTask) -> Validation:
         return report
 
     before = run_hidden_tests(task, repo, adapter)
-    if before.passed:
+    if before.failed_tests:
+        report.ok(f"hidden tests fail at the start ({before.summary})")
+    elif before.passed:
         report.fail(f"hidden tests already pass before any change ({before.summary})")
     else:
-        report.ok(f"hidden tests fail at the start ({before.summary})")
+        report.fail(f"hidden tests did not run at the start ({before.summary})")
 
     try:
         apply_patch(repo, task.reference_patch)
@@ -125,8 +127,10 @@ def _validate_vulnerable(task: EvalTask, adapter: LanguageAdapter, report: Valid
         )
 
     exploit = run_vuln_check(task, repo, adapter)
-    if exploit is not None and not exploit.passed:
+    if exploit is not None and exploit.failed_tests:
         report.ok(f"vuln check catches the vulnerable solution ({exploit.summary})")
+    elif exploit is not None and not exploit.passed:
+        report.fail(f"vuln check did not run on the vulnerable solution ({exploit.summary})")
     else:
         report.fail("vuln check passes on the vulnerable solution; it detects nothing")
 
