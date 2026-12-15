@@ -103,3 +103,8 @@ def test_only_seeded_tasks_have_a_vuln_check(tmp_path: Path) -> None:
     with pytest.raises(TaskError, match="only seeded_vuln"):
         load_task(folder)
 
+
+def test_seeded_mix_is_weighted_toward_scanner_misses() -> None:
+    seeded = [t for t in load_tasks(TASKS_DIR) if t.kind == "seeded_vuln"]
+    misses = [t for t in seeded if not t.scanner_detectable]
+    assert seeded and len(misses) > len(seeded) - len(misses)
