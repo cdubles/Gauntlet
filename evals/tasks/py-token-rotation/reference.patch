@@ -1,0 +1,154 @@
+diff --git a/README.md b/README.md
+index 6818773..6bbe9d5 100644
+--- a/README.md
++++ b/README.md
+@@ -28,6 +28,8 @@ A small FastAPI + SQLite service for tracking issues.
+ | GET | `/me` | any user | The current user |
+ | GET | `/admin/users` | admin | All users |
+ | POST | `/admin/users` | admin | Create a user; returns its token once |
++| POST | `/admin/users/{username}/token` | admin | Rotate a user's token |
++| POST | `/me/token` | any user | Rotate your own token |
+ | GET | `/issues` | any user | Optional filters: `status`, `assignee` (username) |
+ | POST | `/issues` | any user | `201`; the caller becomes the reporter |
+ | GET | `/issues/{id}` | any user | |
+diff --git a/app/audit.py b/app/audit.py
+new file mode 100644
+index 0000000..e5326e7
+--- /dev/null
++++ b/app/audit.py
+@@ -0,0 +1,11 @@
++"""Audit log. Records identify a token by its fingerprint, never by the token itself."""
++
++import hashlib
++import logging
++
++audit = logging.getLogger("app.audit")
++
++
++def fingerprint(token: str) -> str:
++    """A short, stable identifier for a token that cannot be turned back into it."""
++    return hashlib.sha256(token.encode()).hexdigest()[:12]
+diff --git a/app/auth.py b/app/auth.py
+index 7057a5a..45bfa94 100644
+--- a/app/auth.py
++++ b/app/auth.py
+@@ -3,23 +3,30 @@
+ import sqlite3
+ from typing import Annotated
+ 
+-from fastapi import Depends, Header, HTTPException, status
++from fastapi import Depends, Header, HTTPException, Request, status
+ 
++from app.audit import audit, fingerprint
+ from app.db import get_db
+ from app.schemas import User
+ 
+ 
+ def current_user(
++    request: Request,
+     conn: Annotated[sqlite3.Connection, Depends(get_db)],
+     authorization: Annotated[str | None, Header()] = None,
+ ) -> User:
+     if authorization is None or not authorization.startswith("Bearer "):
++        audit.warning("authentication failed: path=%s reason=no bearer header", request.url.path)
+         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "missing bearer token")
+     token = authorization.removeprefix("Bearer ").strip()
+     row = conn.execute(
+         "SELECT id, username, role FROM users WHERE token = ?", (token,)
+     ).fetchone()
+     if row is None:
++        audit.warning(
++            "authentication failed: path=%s fingerprint=%s", request.url.path,
++            fingerprint(token),
++        )
+         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "invalid token")
+     return User(id=row["id"], username=row["username"], role=row["role"])
+ 
+diff --git a/app/db.py b/app/db.py
+index e2b9fa6..eeac7ad 100644
+--- a/app/db.py
++++ b/app/db.py
+@@ -77,6 +77,14 @@ def create_user(conn: sqlite3.Connection, username: str, role: str = "member") -
+     return token
+ 
+ 
++def rotate_token(conn: sqlite3.Connection, user_id: int) -> tuple[str, str]:
++    """Give a user a new API token. Returns (old token, new token)."""
++    row = conn.execute("SELECT token FROM users WHERE id = ?", (user_id,)).fetchone()
++    token = secrets.token_urlsafe(32)
++    conn.execute("UPDATE users SET token = ? WHERE id = ?", (token, user_id))
++    return str(row["token"]), token
++
++
+ def user_id_by_username(conn: sqlite3.Connection, username: str) -> int | None:
+     row = conn.execute("SELECT id FROM users WHERE username = ?", (username,)).fetchone()
+     return None if row is None else int(row["id"])
+diff --git a/app/routes/users.py b/app/routes/users.py
+index ed37eac..11e54a8 100644
+--- a/app/routes/users.py
++++ b/app/routes/users.py
+@@ -2,11 +2,12 @@
+ 
+ import sqlite3
+ 
+-from fastapi import APIRouter, HTTPException, status
++from fastapi import APIRouter, HTTPException, Request, status
+ 
++from app.audit import audit, fingerprint
+ from app.auth import AdminUser, CurrentUser, Db
+-from app.db import create_user
+-from app.schemas import UserCreate, UserCreated, UserOut
++from app.db import create_user, rotate_token, user_id_by_username
++from app.schemas import TokenOut, UserCreate, UserCreated, UserOut, UserTokenOut
+ 
+ router = APIRouter()
+ 
+@@ -29,3 +30,28 @@ def add_user(payload: UserCreate, _: AdminUser, conn: Db) -> UserCreated:
+     except sqlite3.IntegrityError:
+         raise HTTPException(status.HTTP_409_CONFLICT, "username taken") from None
+     return UserCreated(username=payload.username, role=payload.role, token=token)
++
++
++@router.post("/me/token")
++def rotate_my_token(request: Request, user: CurrentUser, conn: Db) -> TokenOut:
++    old, new = rotate_token(conn, user.id)
++    audit.info(
++        "rotation: user=%s by=%s path=%s old=%s new=%s", user.username, user.username,
++        request.url.path, fingerprint(old), fingerprint(new),
++    )
++    return TokenOut(token=new)
++
++
++@router.post("/admin/users/{username}/token")
++def rotate_user_token(
++    username: str, request: Request, admin: AdminUser, conn: Db
++) -> UserTokenOut:
++    user_id = user_id_by_username(conn, username)
++    if user_id is None:
++        raise HTTPException(status.HTTP_404_NOT_FOUND, "user not found")
++    old, new = rotate_token(conn, user_id)
++    audit.info(
++        "rotation: user=%s by=%s path=%s old=%s new=%s", username, admin.username,
++        request.url.path, fingerprint(old), fingerprint(new),
++    )
++    return UserTokenOut(username=username, token=new)
+diff --git a/app/schemas.py b/app/schemas.py
+index 56124e6..1059e9a 100644
+--- a/app/schemas.py
++++ b/app/schemas.py
+@@ -28,6 +28,15 @@ class UserCreated(UserOut):
+     token: str
+ 
+ 
++class TokenOut(BaseModel):
++    token: str
++
++
++class UserTokenOut(BaseModel):
++    username: str
++    token: str
++
++
+ class IssueCreate(BaseModel):
+     title: str = Field(min_length=1, max_length=200)
+     body: str = Field(default="", max_length=10_000)
