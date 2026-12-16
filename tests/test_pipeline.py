@@ -34,6 +34,11 @@ REVIEW_VETO = {
         "fix": "CHECK-OWNERSHIP before changing labels.",
     }],
 }
+RULE = "Only the issue's reporter, its assignee or an admin may change its labels."
+REVIEW_SPEC_VETO = {
+    "verdict": "veto", "summary": "The spec lets anyone label any issue.",
+    "findings": [{**REVIEW_VETO["findings"][0], "spec_change": RULE}],  # type: ignore[index]
+}
 REVIEW_APPROVE = {"verdict": "approve", "summary": "Fine.", "findings": []}
 SCANNER_HIT = ScanFinding(
     "bandit", "B608", "medium", "medium", "app/labels.py", 1, "SQL injection."
@@ -60,7 +65,8 @@ class Script:
     dispute_after: set[str] = field(default_factory=set)
     cost_per_session: float = 0.10
     reviews: list[str] = field(default_factory=lambda: ["approve"])
-    """Config C: each reviewer session's verdict: approve, veto, or none (no review)."""
+    """Config C: each reviewer session's verdict: approve, veto, spec_veto (a veto whose
+    finding overrules the spec), or none (no review)."""
     scanner_blocks: list[bool] = field(default_factory=lambda: [False])
     calls: list[tuple[str, Path, str]] = field(default_factory=list)
 
@@ -103,7 +109,9 @@ def fake(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Callable[[Script], 
             if role == "reviewer":
                 verdict = next(reviews)
                 if verdict != "none":
-                    review = REVIEW_VETO if verdict == "veto" else REVIEW_APPROVE
+                    review = {"veto": REVIEW_VETO, "spec_veto": REVIEW_SPEC_VETO}.get(
+                        verdict, REVIEW_APPROVE
+                    )
                     (out / "review.json").write_text(json.dumps(review), encoding="utf-8")
             run.spent_usd += script.cost_per_session
             return name, {"ok": True, "summary": f"{name} summary", "cost_usd": 0.1}
@@ -313,3 +321,56 @@ def test_missing_review_fails_closed(fake: Callable[[Script], None]) -> None:
     result = _run_c()
     assert (result.shipped, result.stop_reason) == (False, "reviewer_failed")
     assert result.security_checks == []
+
+
+def test_spec_veto_has_the_tester_rewrite_tests_before_the_fix(
+    fake: Callable[[Script], None],
+) -> None:
+    script = Script(gate_results=[True, True], reviews=["spec_veto", "approve"],
+                    scanner_blocks=[False, False])
+    fake(script)
+    result = _run_c()
+    assert result.sessions == [
+        "planner-1", "tester-1", "builder-1", "reviewer-1", "tester-2", "fixer-1", "reviewer-2",
+    ]
+    assert (result.shipped, result.stop_reason) == (True, "gates_pass")
+    assert result.spec_amendments == [RULE]
+    prompts = {name: (workspace, prompt) for name, workspace, prompt in script.calls}
+
+    # The tester gets the rule, in its own repo, and nothing that points at the code.
+    workspace, tester_prompt = prompts["tester-2"]
+    assert workspace.name == "tester-repo"
+    assert RULE in tester_prompt
+    assert "Any member can label any issue" not in tester_prompt
+    assert "CHECK-OWNERSHIP" not in tester_prompt
+    synced = Path(result.run_dir) / "repo" / "tests" / "test_labels.py"
+    assert synced.read_text(encoding="utf-8") == "# written by tester-2\n"
+
+    # The fixer and the next review hold the change to the amended spec.
+    assert RULE in prompts["fixer-1"][1] and "CHECK-OWNERSHIP" in prompts["fixer-1"][1]
+    assert RULE in prompts["reviewer-2"][1]
+    saved = Path(result.run_dir) / "out" / pipeline.AMENDMENTS_FILE
+    assert json.loads(saved.read_text(encoding="utf-8")) == [RULE]
+
+
+def test_a_repeated_spec_change_does_not_rewrite_the_tests_again(
+    fake: Callable[[Script], None],
+) -> None:
+    script = Script(
+        gate_results=[True, True, True], reviews=["spec_veto", "spec_veto", "approve"],
+        scanner_blocks=[False, False, False],
+    )
+    fake(script)
+    result = _run_c()
+    assert [s for s in result.sessions if s.startswith("tester")] == ["tester-1", "tester-2"]
+    assert result.spec_amendments == [RULE]
+    assert result.shipped
+
+
+def test_a_code_only_veto_leaves_the_tests_alone(fake: Callable[[Script], None]) -> None:
+    script = Script(gate_results=[True, True], reviews=["veto", "approve"],
+                    scanner_blocks=[False, False])
+    fake(script)
+    result = _run_c()
+    assert "tester-2" not in result.sessions
+    assert result.spec_amendments == []

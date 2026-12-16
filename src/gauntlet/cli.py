@@ -214,6 +214,8 @@ def eval_run(
             + (f" {', '.join(blocking)}" if blocking else "")
             + f"; reviewer: {reviewer['verdict']}, {len(reviewer['findings'])} findings)"
         )
+    for rule in result.spec_amendments:
+        typer.echo(f"Spec amended: {rule}")
     typer.echo(f"Cost:         ${result.cost_usd:.4f}")
     typer.echo(f"Tokens:       {result.tokens_in:,} in, {result.tokens_out:,} out")
     typer.echo(f"Agent time:   {result.agent_duration_ms / 1000:.0f}s")

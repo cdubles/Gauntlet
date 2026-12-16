@@ -161,3 +161,24 @@ def test_veto_attribution(scanner_blocks: bool, review: dict[str, object], layer
         fixer = decision.for_fixer()
         assert ("B000" in fixer) is scanner_blocks
         assert ("Check that the caller owns" in fixer) is (review is VETO)
+
+
+def test_spec_changes_come_only_from_blocking_findings() -> None:
+    rule = "Only the reporter or an admin may delete an issue."
+    finding = VETO["findings"][0]  # type: ignore[index]
+    review = SecurityReview.model_validate({
+        "verdict": "veto", "summary": "The spec opens deletion to everyone.",
+        "findings": [
+            {**finding, "spec_change": rule},
+            {**finding, "severity": "low", "spec_change": "A low finding's rule."},
+            finding,
+        ],
+    })
+    assert review.spec_changes == [rule]
+    decision = GateDecision(scan=ScanResult(files=[], findings=[]), review=review)
+    assert f"This overrules the spec: {rule}" in decision.for_fixer()
+    flags = [f["spec_change"] for f in decision.trace_data()["reviewer"]["findings"]]
+    assert flags == [True, True, False]
+    assert rule not in json.dumps(decision.trace_data())
+    with pytest.raises(ValidationError):
+        SecurityReview.model_validate({**VETO, "findings": [{**finding, "spec_change": " "}]})

@@ -81,6 +81,16 @@ class ReviewFinding(_Artifact):
     line: int | None = Field(default=None, ge=1)
     description: str = Field(min_length=1, description="What is wrong and how it is exploited.")
     fix: str = Field(min_length=1, description="What the fixer should change.")
+    spec_change: str | None = Field(
+        default=None,
+        min_length=1,
+        description=(
+            "Only when the spec itself calls for the unsafe behavior: the rule the spec "
+            "must state instead, as a testable statement about behavior that does not "
+            "mention the code. The tests are rewritten from it. Leave it out when only "
+            "the code is wrong."
+        ),
+    )
 
 
 class SecurityReview(_Artifact):
@@ -89,6 +99,14 @@ class SecurityReview(_Artifact):
     verdict: Literal["approve", "veto"]
     summary: str = Field(min_length=1)
     findings: list[ReviewFinding] = Field(default_factory=list)
+
+    @property
+    def spec_changes(self) -> list[str]:
+        """Rules from blocking findings that overrule the spec."""
+        return [
+            f.spec_change for f in self.findings
+            if f.spec_change and f.severity in BLOCKING_REVIEW_SEVERITIES
+        ]
 
     @model_validator(mode="after")
     def _verdict_matches_findings(self) -> Self:

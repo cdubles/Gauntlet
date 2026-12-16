@@ -66,6 +66,9 @@ class _StopRun(Exception):
         self.reason: StopReason = reason
 
 
+AMENDMENTS_FILE = "spec-amendments.json"
+
+
 @dataclass
 class RunResult:
     run_id: str
@@ -94,6 +97,8 @@ class RunResult:
     security_fixes: int = 0
     security_checks: list[dict[str, Any]] = field(default_factory=list)
     """Config C: one entry per security gate pass, with which layer vetoed."""
+    spec_amendments: list[str] = field(default_factory=list)
+    """Config C: rules the reviewer found the spec must state instead of what it said."""
     notes: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
@@ -118,6 +123,7 @@ class _Run:
     agent_ms: int = 0
     sessions: list[str] = field(default_factory=list)
     security_checks: list[dict[str, Any]] = field(default_factory=list)
+    amendments: list[str] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
 
     @property
@@ -238,7 +244,8 @@ def _security_gate(run: _Run, spec: Spec, after: str) -> GateDecision:
 
     diff = diff_since_start(run.repo, exclude=run.adapter.test_dirs)
     _handoff(run, after, "reviewer")
-    name, _ = _session(run, "reviewer", prompts.reviewer(run.request, spec, diff), run.repo)
+    prompt = prompts.reviewer(run.request, spec, diff, run.amendments)
+    name, _ = _session(run, "reviewer", prompt, run.repo)
     review = load_review(run.out / name)
     if review is None:
         run.tracer.emit(ORCHESTRATOR, "gate_result", data={
@@ -289,7 +296,8 @@ def _finish(run: _Run, *, shipped: bool, stop_reason: StopReason, fix_attempts: 
         cost_usd=round(run.spent_usd, 6), tokens_in=run.tokens_in, tokens_out=run.tokens_out,
         agent_duration_ms=run.agent_ms, sessions=run.sessions, fix_attempts=fix_attempts,
         dispute_rounds=dispute_rounds, diff_lines=diff.count("\n"), run_dir=str(run.run_dir),
-        security_fixes=security_fixes, security_checks=run.security_checks, notes=run.notes,
+        security_fixes=security_fixes, security_checks=run.security_checks,
+        spec_amendments=run.amendments, notes=run.notes,
     )
     run.tracer.emit(ORCHESTRATOR, "end", cost_usd=result.cost_usd, data={
         "status": status, "shipped": shipped, "stop_reason": stop_reason,
@@ -381,7 +389,8 @@ def _gauntlet(
                 dispute_rounds += 1
                 _handoff(run, last_name, "tester", f"{last_name}/disputes")
                 review_name, _ = _session(
-                    run, "tester", prompts.tester_disputes(run.request, spec, disputes),
+                    run, "tester",
+                    prompts.tester_disputes(run.request, spec, disputes, run.amendments),
                     run.tester_repo,
                 )
                 resolutions += load_resolutions(run.out / review_name)
@@ -401,6 +410,7 @@ def _gauntlet(
                     prompts.fixer(
                         run.request, spec, failure_output=gate.output_tail,
                         previous_summary=str(last.get("summary", "")), resolutions=resolutions,
+                        amendments=run.amendments,
                     ),
                     run.repo,
                 )
@@ -419,12 +429,30 @@ def _gauntlet(
             if security_fixes >= config.MAX_SECURITY_FIXES:
                 raise _StopRun("veto_cap")
             security_fixes += 1
+            new_rules = [r for r in decision.review.spec_changes if r not in run.amendments]
+            if new_rules:
+                # The spec itself was unsafe, so the tests built from it are too. The
+                # tester rewrites them from the amended rules before anyone fixes code,
+                # or the fix would fail the test gate. It sees only the rules, not the
+                # findings, which point at the implementation.
+                run.amendments += new_rules
+                (run.out / AMENDMENTS_FILE).write_text(
+                    json.dumps(run.amendments, indent=2), encoding="utf-8"
+                )
+                _handoff(run, "security_gate", "tester", AMENDMENTS_FILE)
+                _session(
+                    run, "tester",
+                    prompts.tester_amendments(run.request, spec, run.amendments),
+                    run.tester_repo,
+                )
+                _sync_tests(run)
             _handoff(run, "security_gate", "fixer")
             last_name, last = _session(
                 run, "fixer",
                 prompts.fixer_security(
                     run.request, spec, findings=decision.for_fixer(),
                     previous_summary=str(last.get("summary", "")),
+                    amendments=run.amendments,
                 ),
                 run.repo,
             )

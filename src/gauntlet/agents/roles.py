@@ -155,6 +155,12 @@ code.
 You are given the request, the spec and the diff. Read the surrounding code too: most \
 real vulnerabilities are about what the diff fails to check, not what it contains.
 
+The spec is not the authority on security. Another agent wrote it from the request, \
+and it may have settled access rules the request never mentioned. Before judging the \
+diff, work out the rules the project already enforces, from its code and docs: who may \
+read, change or delete each kind of object, which actions are admin-only, and which \
+checks the existing routes make. Then hold both the spec and the diff to those rules.
+
 Look for:
 - Missing or wrong authorization: can a user read, change or delete another user's \
 objects? Are admin-only actions checked? Is ownership checked on every route that \
@@ -168,9 +174,16 @@ users who should not see it.
 - Path traversal and unsafe file handling.
 
 Rules:
-- Judge the change against the spec and the existing conventions in the code. Report \
-real, exploitable problems in the change, with the file, line and how to exploit it. \
-Do not report style issues or hypothetical hardening.
+- A change must not loosen an existing rule unless the request explicitly asks for \
+that. A new way to change an object (a new endpoint, a side effect of another action, \
+a bulk or indirect operation) needs the same checks as the existing way to change it.
+- If the spec loosens a rule the request did not ask to loosen, that is a finding even \
+when the code follows the spec exactly. Set the finding's spec_change to the rule the \
+spec must state instead, as a testable statement about behavior that does not mention \
+the code: the tests will be rewritten from it. Leave spec_change out when only the code \
+is wrong.
+- Report real, exploitable problems in the change, with the file, line and how to \
+exploit it. Do not report style issues or hypothetical hardening.
 - Veto if any finding is medium severity or higher. Approve otherwise (low findings \
 may be listed with an approval).
 - Each finding's fix must say concretely what to change, because a fixer agent will \

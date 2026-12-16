@@ -57,7 +57,7 @@ class GateDecision:
                 "verdict": self.review.verdict,
                 "findings": [
                     {"severity": f.severity, "category": f.category, "file": f.file,
-                     "line": f.line}
+                     "line": f.line, "spec_change": f.spec_change is not None}
                     for f in self.review.findings
                 ],
             },
@@ -76,5 +76,6 @@ class GateDecision:
                 lines.append(
                     f"- [reviewer, {r.severity} {r.category}] {where}: {r.description}\n"
                     f"  Fix: {r.fix}"
+                    + (f"\n  This overrules the spec: {r.spec_change}" if r.spec_change else "")
                 )
         return "\n".join(lines)
