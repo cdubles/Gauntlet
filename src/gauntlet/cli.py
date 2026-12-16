@@ -9,7 +9,7 @@ from typing import Annotated
 import typer
 
 from gauntlet import __version__, config
-from gauntlet.sandbox import container
+from gauntlet.sandbox import container, image
 
 app = typer.Typer(help="Gauntlet: code has to earn its way through.", no_args_is_help=True)
 sandbox_app = typer.Typer(help="Manage and check the agent sandbox.", no_args_is_help=True)
@@ -29,8 +29,20 @@ def _build_images(*, proxy: bool) -> None:
     typer.echo("Building Python sandbox image...")
     container.build_image(
         config.SANDBOX_PYTHON_IMAGE, docker_dir / "sandbox-python" / "Dockerfile",
-        config.REPO_ROOT,
+        config.REPO_ROOT, labels={image.SOURCE_LABEL: image.source_hash(config.REPO_ROOT)},
     )
+
+
+def _prepare_images(*, build: bool, proxy: bool) -> None:
+    """Build the images, or with --no-build make sure the sandbox image is current."""
+    if build:
+        _build_images(proxy=proxy)
+        return
+    try:
+        image.ensure_current(config.SANDBOX_PYTHON_IMAGE, config.REPO_ROOT)
+    except image.StaleImageError as exc:
+        typer.echo(f"{exc}. Run again without --no-build.", err=True)
+        raise typer.Exit(code=2) from None
 
 
 @app.command()
@@ -60,8 +72,7 @@ def sandbox_check(
         typer.echo("ANTHROPIC_API_KEY is not set. Add it to .env (see .env.example).", err=True)
         raise typer.Exit(code=2)
 
-    if build:
-        _build_images(proxy=True)
+    _prepare_images(build=build, proxy=True)
 
     typer.echo("Starting egress proxy and networks...")
     container.ensure_proxy()
@@ -128,8 +139,7 @@ def eval_validate(
     except TaskError as exc:
         typer.echo(str(exc), err=True)
         raise typer.Exit(code=2) from None
-    if build:
-        _build_images(proxy=False)
+    _prepare_images(build=build, proxy=False)
 
     failed = 0
     for task in tasks:
@@ -180,8 +190,7 @@ def eval_run(
     except TaskError as exc:
         typer.echo(str(exc), err=True)
         raise typer.Exit(code=2) from None
-    if build:
-        _build_images(proxy=False)
+    _prepare_images(build=build, proxy=False)
 
     typer.echo(f"Running {task.id} under config {config_name} (budget ${budget:.2f})...")
     result = runners[config_name](task, budget_usd=budget)

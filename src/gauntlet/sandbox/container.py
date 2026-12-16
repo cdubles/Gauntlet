@@ -12,7 +12,7 @@ tunnels to hosts in docker/egress-proxy/allowed_hosts.txt.
 import shutil
 import subprocess
 import uuid
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 from gauntlet import config
@@ -45,9 +45,12 @@ def docker(
     return result
 
 
-def build_image(tag: str, dockerfile: Path, context: Path) -> None:
+def build_image(
+    tag: str, dockerfile: Path, context: Path, *, labels: Mapping[str, str] | None = None
+) -> None:
     """Build an image from a Dockerfile."""
-    docker("build", "--tag", tag, "--file", str(dockerfile), str(context))
+    label_args = [arg for k, v in (labels or {}).items() for arg in ("--label", f"{k}={v}")]
+    docker("build", "--tag", tag, "--file", str(dockerfile), *label_args, str(context))
 
 
 def ensure_network(name: str, *, internal: bool) -> None:
